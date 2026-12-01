@@ -145,13 +145,31 @@
     return links;
   }
 
-  function documentTasks() {
+  function taskEmbeds() {
     return [...document.querySelectorAll('iframe[src]')].flatMap(frame => {
-      if (!URL.canParse(frame.src) || !/\/ananas\/modules\/pdf\/index\.html$/i.test(new URL(frame.src).pathname)) return [];
+      if (!URL.canParse(frame.src)) return [];
+      const url = new URL(frame.src);
+      if (url.protocol !== 'https:' || !/(^|\.)chaoxing\.com$/i.test(url.hostname)) return [];
+      const kind = playerPath.test(url.pathname) ? 'media' :
+        /\/ananas\/modules\/pdf\/index\.html$/i.test(url.pathname) ? 'pdf' : null;
+      if (!kind) return [];
       const task = frame.closest('.ans-attach-ct') || frame.parentElement;
+      const marker = '.ans-job-finished, .ans-job-icon[aria-label="任务点已完成"], .ans-job-icon[title="任务点已完成"]';
+      const marks = task?.querySelectorAll('.ans-job-icon') || [];
       const position = Array.from(window.frames).indexOf(frame.contentWindow);
-      return [{ position, completed: Boolean(task?.querySelector('.ans-job-finished, .ans-job-icon[aria-label="任务点已完成"]') ||
-        frame.closest('.ans-job-finished')) }];
+      const ownTask = task?.querySelectorAll('iframe').length === 1;
+      return [{ kind, position, url: url.href, completed: Boolean(frame.closest('.ans-job-finished') ||
+        (ownTask && (task.matches(marker) || task.querySelector(marker) ||
+          [...marks].some(icon => icon.textContent.trim() === '任务点已完成')))) }];
+    });
+  }
+
+  function unaccountedTask(embeds) {
+    const known = new Set(embeds.filter(task => task.completed).map(task => window.frames[task.position]));
+    return [...document.querySelectorAll('.ans-attach-ct, iframe[jobid], iframe[data-jobid]')].some(node => {
+      if (!visible(node) || node.closest('.ans-job-finished')) return false;
+      const frames = node.matches('iframe') ? [node] : [...node.querySelectorAll('iframe')];
+      return !frames.length || frames.some(frame => !known.has(frame.contentWindow));
     });
   }
 
@@ -167,7 +185,7 @@
         if (completed && !ownCompleted) positions.push(-1);
         ownCompleted = completed;
       } else {
-        const tasks = new Map(documentTasks().map(task => [task.position, task]));
+        const tasks = new Map(taskEmbeds().filter(task => task.kind === 'pdf').map(task => [task.position, task]));
         for (const frame of document.querySelectorAll('iframe[src]')) {
           const position = Array.from(window.frames).indexOf(frame.contentWindow);
           if (!tasks.get(position)?.completed) { completedFrames.delete(frame); continue; }
@@ -410,6 +428,7 @@
         resources: resourceLinks()
       });
     } else if (message.type === 'inspect') {
+      const embeds = pdfPage ? [] : taskEmbeds();
       respond({
         course: isChapter(),
         player: Boolean(playerKind),
@@ -417,7 +436,12 @@
         pdf: pdfPage ? { links: pdfLinks(), completed: hasVisible('.ans-job-finished'),
           position: window === window.top ? -1 : Array.from(window.parent.frames).indexOf(window) } : null,
         pdfProgress: pdfProgress(message.pdfScope),
-        documentTasks: pdfPage ? [] : documentTasks(),
+        framePosition: window === window.top ? -1 : Array.from(window.parent.frames).indexOf(window),
+        taskEmbeds: embeds,
+        chapterLoaded: document.readyState === 'complete' &&
+          !hasVisible('#loading, #loadingDiv, .loading, .ans-loading, [aria-busy="true"]'),
+        unaccountedTask: unaccountedTask(embeds),
+        taskCompleted: Boolean(playerKind && hasVisible('.ans-job-finished, .ans-job-icon[aria-label="任务点已完成"]')),
         quiz: hasVisible('.ans-videoquiz') || (Boolean(playerKind) && hasVisible(quizSelector)),
         blocked: hasVisible('#verifyCodeWin, #workpop'),
         ...pendingTasks(),

@@ -89,7 +89,7 @@ function render({ detection, ok, video, media = [], count, course, site, endedCo
   if (mediaSelect.dataset.media !== signature) {
     setAttr(mediaSelect, 'data-media', signature);
     write(() => mediaSelect.replaceChildren(...media.map((item, index) =>
-      new Option(`${item.kind === 'audio' ? '音频' : '视频'} ${index + 1}${item.ended ? '（已播完）' : ''}`, item.target))));
+      new Option(`${item.kind === 'audio' ? '音频' : '视频'} ${index + 1}${item.completed ? '（任务已完成）' : item.ended ? '（已播完）' : ''}`, item.target))));
   }
   write(() => { if (video?.target) mediaSelect.value = video.target; });
   const unfinished = taskPoints.filter(task => !task.completed).length;

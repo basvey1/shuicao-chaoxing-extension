@@ -95,11 +95,31 @@ async function inspect(tabId) {
     return { frame, owner, state: await exchange(tabId, frame, { type: 'inspect', pdfScope: owner !== undefined }) };
   }));
   const page = results[0].state;
+  const statesByFrame = new Map(results.map(({ frame, state }) => [frame.frameId, state]));
+  function embedFor(frame, kind) {
+    const state = statesByFrame.get(frame.frameId);
+    const embeds = statesByFrame.get(frame.parentFrameId)?.taskEmbeds || [];
+    const position = state?.framePosition;
+    const candidates = embeds.filter(item => item.kind === kind && item.url === frame.url);
+    if (position >= 0) {
+      return embeds.find(item => item.kind === kind && item.position === position);
+    }
+    if (candidates.length === 1 && frames.filter(item =>
+      item.parentFrameId === frame.parentFrameId && item.url === frame.url).length === 1) return candidates[0];
+  }
+  const completedPlayers = new Set(playerFrames.filter(frame =>
+    statesByFrame.get(frame.frameId)?.taskCompleted || embedFor(frame, 'media')?.completed).map(frame => frame.frameId));
+  function completedMedia(frame) {
+    for (let ancestor = frame; ancestor; ancestor = byFrame.get(ancestor.parentFrameId)) {
+      if (completedPlayers.has(ancestor.frameId)) return true;
+    }
+    return false;
+  }
   const mediaFrames = playerFrames.length ? results.filter(({ frame }) =>
     playerFrames.some(player => player.frameId === frame.frameId || player.frameId === frame.parentFrameId)
   ) : results;
   const candidates = mediaFrames.flatMap(({ frame, state }) =>
-    (state?.videos || []).map(video => ({ ...video, frame }))
+    (state?.videos || []).map(video => ({ ...video, frame, completed: completedMedia(frame) }))
   );
   const primary = candidates.filter(video => video.primary);
   const videos = [...new Map((!playerFrames.length && primary.length ? primary : candidates)
@@ -108,7 +128,8 @@ async function inspect(tabId) {
   const quizTasks = results.filter(({ state }) => state?.quizTask).map(({ frame }) => frame.documentId);
   const chapterMarker = JSON.stringify([page?.chapterMarker || '',
     ...frames.filter(frame => frame.frameId !== 0 && pathMatches(frame, cardsPath)).map(frame => frame.url)]);
-  const required = results.filter(({ frame }) => frame.frameId === 0 || pathMatches(frame, playerPath));
+  const required = results.filter(({ frame }) => frame.frameId === 0 ||
+    (pathMatches(frame, playerPath) && !completedPlayers.has(frame.frameId)));
   const chapterFrames = results.filter(({ frame }) => frame.frameId === 0 || pathMatches(frame, cardsPath));
   const emptyChapter = pathMatches(top, coursePath) && chapterFrames.every(({ frame, state }) => state?.chapterContent &&
     state.chapterContent.cards <= chapterFrames.filter(item => item.frame.parentFrameId === frame.frameId).length) &&
@@ -116,11 +137,11 @@ async function inspect(tabId) {
     !states.some(state => state?.pendingTask || state?.quiz || state?.blocked);
   const chapterContentId = JSON.stringify(chapterFrames.map(({ frame }) => frame.documentId));
   const missingFrames = required.filter(({ state }) => !state || state.code === 'no-frame').length;
-  const waitingForPlayer = !videos.length && mediaFrames.some(({ state }) => state?.player);
+  const waitingForPlayer = playerFrames.some(frame => !completedPlayers.has(frame.frameId) &&
+    !videos.some(video => video.frame.frameId === frame.frameId || video.frame.parentFrameId === frame.frameId));
   const taskPoints = documents.map(frame => {
     const pdf = results.find(result => result.frame === frame)?.state?.pdf;
-    const parent = results.find(result => result.frame.frameId === frame.parentFrameId)?.state;
-    const task = pdf?.position >= 0 && parent?.documentTasks?.find(item => item.position === pdf.position);
+    const task = embedFor(frame, 'pdf');
     const depth = result => {
       let count = 0;
       for (let node = result.frame; node && node.frameId !== frame.frameId; node = byFrame.get(node.parentFrameId)) count++;
@@ -132,13 +153,18 @@ async function inspect(tabId) {
       url: pdf?.links[0]?.url || frame.url,
       taskId: frame.documentId,
       parentId: results.find(result => result.frame.frameId === frame.parentFrameId)?.frame.documentId,
-      position: pdf?.position,
+      position: pdf?.position ?? task?.position,
       completed: pdf?.completed === true || task?.completed === true,
       reader: reader?.frame.documentId,
       progress: reader?.state.pdfProgress
     };
   });
-  return { top, next: Boolean(page?.next), videos, results, chapterMarker, emptyChapter, chapterContentId,
+  const allTasksCompleted = chapterFrames.every(({ state }) => state?.chapterLoaded && !state.pendingTask &&
+    !state.unaccountedTask) && (playerFrames.length > 0 || taskPoints.length > 0) &&
+    playerFrames.every(frame => completedPlayers.has(frame.frameId)) &&
+    videos.every(video => video.completed) && taskPoints.every(item => item.completed) &&
+    !states.some(state => state?.pendingTask || state?.quiz || state?.blocked) && !quizTasks.length;
+  return { top, next: Boolean(page?.next), videos, results, chapterMarker, emptyChapter, allTasksCompleted, chapterContentId,
     timeout: required.some(({ state }) => state?.code === 'timeout'),
     rejected: required.some(({ state }) => state?.code === 'error'),
     missingFrames, disconnected: missingFrames > 0, waitingForPlayer, taskPoints,
@@ -147,12 +173,14 @@ async function inspect(tabId) {
     blocked: states.some(state => state?.blocked),
     pendingTask: states.some(state => state?.pendingTask),
     pendingNonQuizTask: states.some(state => state?.pendingNonQuizTask),
-    loading: videos.some(video => !video.ready) };
+    loading: videos.some(video => !video.completed && !video.ready) };
 }
 
 function current(videos) {
   return videos.find(video => !video.paused && !video.ended) || videos.find(video => !video.ended);
 }
+
+const nextMedia = videos => current(videos.filter(video => !video.completed));
 
 function mediaId(video) {
   return `${video.frame.documentId}:${video.id}`;
@@ -196,7 +224,7 @@ function canSkipQuiz(snapshot, config) {
   return config.continuous && config.autoNext && config.skipQuiz && snapshot.quizTasks.length > 0 &&
     !stopReason(snapshot, null, true) && !snapshot.loading && !snapshot.waitingForPlayer &&
     !snapshot.pendingNonQuizTask && !snapshot.taskPoints.some(item => !item.completed || item.progress?.running) &&
-    !current(snapshot.videos);
+    !nextMedia(snapshot.videos);
 }
 
 async function skipCurrentQuiz(tabId, before, config) {
@@ -296,7 +324,7 @@ async function follow(tabId, before, nextChapter, source, saved, pdfReader) {
           automation.set(tabId, '课程仍显示未完成或有内容未加载，请核对当前章节。');
           return;
         }
-        const readyVideo = current(snapshot.videos);
+        const readyVideo = nextMedia(snapshot.videos);
         if (readyVideo?.ready) {
           if (task.pdfReader && manualPauses.get(tabId) !== videoKey(readyVideo)) await startMedia(tabId, readyVideo, config);
           return;
@@ -334,7 +362,7 @@ async function follow(tabId, before, nextChapter, source, saved, pdfReader) {
       if (canceled(config)) return;
       const after = await inspect(tabId);
       if (pendingChapter.get(tabId) !== token) return;
-      const emptyEligible = after?.emptyChapter && config.autoNext && (!task.dispatchedAt ||
+      const emptyEligible = (after?.emptyChapter || after?.allTasksCompleted) && config.autoNext && (!task.dispatchedAt ||
         chapterChanged(after, task) || (task.chapterContentId && task.chapterContentId !== after.chapterContentId));
       const identity = emptyEligible ? JSON.stringify([after.chapterMarker, after.chapterContentId, after.top.url]) : null;
       if (identity !== emptyIdentity) {
@@ -356,7 +384,7 @@ async function follow(tabId, before, nextChapter, source, saved, pdfReader) {
             after.quizTasks.some(id => !task.quizDocuments.includes(id)));
         const noTasks = emptySince !== undefined && Date.now() - emptySince >= 2500;
         if ((newQuiz || noTasks) && !after.next) {
-          return automation.set(tabId, newQuiz ? '检测到答题任务，但找不到可用的下一节。' : '本节无任务点，找不到可用的下一节。');
+          return automation.set(tabId, newQuiz ? '检测到答题任务，但找不到可用的下一节。' : noNext);
         }
         if (newQuiz || noTasks) {
           const count = (task.skippedChapters || task.quizSkips || 0) + 1;
@@ -370,14 +398,15 @@ async function follow(tabId, before, nextChapter, source, saved, pdfReader) {
           for (const key of task.previous) old.add(key);
           token.nextChapter = true;
           emptySince = undefined;
-          await phase(newQuiz ? '正在跳过答题，等待下一节加载。' : '本节无任务点，正在打开下一节。');
+          await phase(newQuiz ? '正在跳过答题，等待下一节加载。' :
+            after.allTasksCompleted ? '本节任务点已完成，正在打开下一节。' : '本节无任务点，正在打开下一节。');
           const updated = await settings(tabId);
           if (canceled(updated) || !updated.autoNext || (newQuiz && !updated.skipQuiz)) return;
           const result = await advance(tabId, after);
           if (result !== 'advanced' && result !== 'timeout') return;
           continue;
         }
-        const video = current(after.videos.filter(item => !old.has(videoKey(item))));
+        const video = nextMedia(after.videos.filter(item => !old.has(videoKey(item))));
         const reason = stopReason(after, video?.frame, config.skipQuiz && config.autoNext);
         if (reason && (newChapter || video?.ready)) return automation.set(tabId, reason);
         if (video?.ready) {
@@ -390,7 +419,7 @@ async function follow(tabId, before, nextChapter, source, saved, pdfReader) {
           lastPlayback = result.message;
         }
         const newPdf = after.taskPoints.some(item => item.reader && !task.pdfReaders?.includes(item.reader));
-        if ((!task.dispatchedAt || newChapter || newPdf) && !current(after.videos) && !after.waitingForPlayer &&
+        if ((!task.dispatchedAt || newChapter || newPdf) && !nextMedia(after.videos) && !after.waitingForPlayer &&
           !after.loading && !reason && await startPdf(tabId, after)) return;
       }
       await new Promise(resolve => setTimeout(resolve, 500));
@@ -440,7 +469,7 @@ async function onEnded(tabId, sender, id) {
   }
 
   if (snapshot.videos.some(video => !video.paused && !video.ended)) return;
-  const video = current(snapshot.videos);
+  const video = nextMedia(snapshot.videos);
   if (video) {
     await startMedia(tabId, video, config);
   } else if (await startPdf(tabId, snapshot)) {
@@ -461,7 +490,7 @@ async function resumePlayback(tabId, sender, ids) {
   if (!snapshot || stopReason(snapshot, null, config.skipQuiz && config.continuous && config.autoNext) ||
     snapshot.videos.some(video => !video.paused && !video.ended)) return;
   const video = snapshot.videos.find(item =>
-    item.frame.documentId === sender.documentId && ids.includes(item.id) && item.paused && !item.ended &&
+    item.frame.documentId === sender.documentId && ids.includes(item.id) && item.paused && !item.ended && !item.completed &&
     manualPauses.get(tabId) !== videoKey(item)
   );
   if (video) await startMedia(tabId, video, config);
@@ -563,8 +592,8 @@ async function popupAction(tabId, message) {
         stopReason(snapshot, active?.frame, config.skipQuiz && config.continuous && config.autoNext) ||
         (snapshot.quizTasks.length ? '本节有答题任务。跳过后仍可返回作答。' : ''),
       count: snapshot.videos.length,
-      media: snapshot.videos.map(item => ({ target: mediaId(item), kind: item.kind, ended: item.ended })),
-      endedCount: snapshot.videos.filter(item => item.ended).length,
+      media: snapshot.videos.map(item => ({ target: mediaId(item), kind: item.kind, ended: item.ended, completed: item.completed })),
+      endedCount: snapshot.videos.filter(item => item.ended || item.completed).length,
       video: video && {
         target: mediaId(video), ready: video.ready,
         paused: video.paused, ended: video.ended, time: video.time, duration: video.duration, rate: video.rate,
@@ -595,13 +624,14 @@ async function popupAction(tabId, message) {
       canSkipQuiz(snapshot, updated) && !tabQueue.has(tabId)) {
       void enqueue(tabId, () => checkForQuiz(tabId)).catch(() => {});
     } else if (message.type === 'autoNext' && updated.autoNext && updated.continuous &&
-      snapshot.emptyChapter && !tabQueue.has(tabId)) {
+      (snapshot.emptyChapter || snapshot.allTasksCompleted) && !tabQueue.has(tabId)) {
       void enqueue(tabId, () => follow(tabId, snapshot, false)).catch(() => {});
     } else if (message.type === 'continuous' && message.enabled &&
-      !stopReason(snapshot, active?.frame, updated.skipQuiz && updated.autoNext)) {
-      if (active) {
+      !stopReason(snapshot, nextMedia(snapshot.videos)?.frame, updated.skipQuiz && updated.autoNext)) {
+      const playable = nextMedia(snapshot.videos);
+      if (playable) {
         manualPauses.delete(tabId);
-        const result = await startMedia(tabId, active, updated);
+        const result = await startMedia(tabId, playable, updated);
         return result.ok ? result : { ...result, message: '连续播放偏好已保存。' + result.message };
       }
       if (!snapshot.waitingForPlayer && !snapshot.loading && await startPdf(tabId, snapshot, true)) return { ok: true };
@@ -712,7 +742,7 @@ async function onPdfEvent(tabId, documentId, type, positions = []) {
   const task = (await chrome.storage.session.get(key))[key];
   if (task?.phase === 'manual' && Date.now() < task.deadlineAt && !chapterChanged(snapshot, task)) return;
   if (type === 'pdfDetected') {
-    if (!current(snapshot.videos) && !snapshot.waitingForPlayer && !snapshot.loading) await startPdf(tabId, snapshot);
+    if (!nextMedia(snapshot.videos) && !snapshot.waitingForPlayer && !snapshot.loading) await startPdf(tabId, snapshot);
     return;
   }
   if (!confirmed && !['ended', 'unknown-end'].includes(item.progress?.state)) return;
@@ -730,7 +760,7 @@ async function onPdfEvent(tabId, documentId, type, positions = []) {
       const pdf = snapshot.taskPoints.find(task => task.taskId === item.taskId);
       if (pdf?.completed && !snapshot.disconnected && !snapshot.timeout && !snapshot.rejected) {
         if (pdf.progress?.running) await pdfCommand(tabId, pdf.reader, false);
-        const video = current(snapshot.videos);
+        const video = nextMedia(snapshot.videos);
         if (video?.ready) {
           if (manualPauses.get(tabId) !== videoKey(video)) await startMedia(tabId, video, config);
           return;
@@ -764,7 +794,7 @@ async function onMediaDetected(tabId, sender, ids) {
   const snapshot = await inspect(tabId);
   if (!snapshot || snapshot.videos.some(video => !video.paused && !video.ended) ||
     snapshot.taskPoints.some(item => item.progress?.running)) return;
-  const video = current(snapshot.videos);
+  const video = nextMedia(snapshot.videos);
   if (!video?.ready || video.frame.documentId !== sender.documentId || !ids.includes(video.id) ||
     manualPauses.get(tabId) === videoKey(video) ||
     stopReason(snapshot, video.frame, config.skipQuiz && config.autoNext)) return;
@@ -857,7 +887,8 @@ chrome.webNavigation.onCompleted.addListener(details => {
     const config = await settings(tabId);
     if (!config.continuous || !config.autoNext || await recoveryBlocks(tabId)) return;
     const snapshot = await inspect(tabId);
-    if (!snapshot?.emptyChapter || !snapshot.results.some(({ frame }) => frame.documentId === details.documentId)) return;
+    if (!(snapshot?.emptyChapter || snapshot?.allTasksCompleted) ||
+      !snapshot.results.some(({ frame }) => frame.documentId === details.documentId)) return;
     const key = taskKey(tabId);
     const task = (await chrome.storage.session.get(key))[key];
     if (task?.phase === 'manual') {
