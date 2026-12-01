@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "edge-学习通之神",
+  "version": "1.6.1",
+  "minimum_chrome_version": "120",
+  "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },
+  "description": "学习通静音接播、倍速、字幕、音频播放和章节进度。",
+  "permissions": ["storage", "webNavigation", "alarms"],
+  "host_permissions": ["https://*.chaoxing.com/*"],
+  "optional_host_permissions": ["https://*/*"],
+  "content_security_policy": { "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" },
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html" },
+  "content_scripts": [{
+    "matches": ["https://*.chaoxing.com/*"],
+    "js": ["quiz/core/00-namespace.js", "quiz/core/normalize.js", "quiz/dom/selectors.js", "quiz/dom/detector.js", "quiz/page.js", "course.js"],
+    "all_frames": true,
+    "match_origin_as_fallback": true,
+    "run_at": "document_idle"
+  }]
+}

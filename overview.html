@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>课程总览 · edge-学习通之神</title>
+<link rel="stylesheet" href="practice.css">
+<script defer src="overview.js"></script>
+<main>
+  <h1>课程总览</h1>
+  <p id="status" role="status"></p>
+  <nav>
+    <label>已打开的学习通页面 <select id="tabs"></select></label>
+    <button id="refresh">刷新总览</button>
+    <button id="next" disabled>打开下一条待办</button>
+    <a id="login" href="https://passport2.chaoxing.com/login" target="_blank" rel="noopener" hidden>打开学习通官网登录</a>
+  </nav>
+  <section>
+    <h2>学习通页面显示的章节状态</h2>
+    <ol id="items"></ol>
+  </section>
+  <section>
+    <h2>本机保存的章节</h2>
+    <p id="bookmark"></p>
+    <button id="restore" disabled>恢复上次阅读</button>
+    <button id="discard" hidden>丢弃待恢复记录</button>
+    <a href="practice.html">最近练习</a>
+    <ul id="bookmarks"></ul>
+  </section>
+</main>
+</html>

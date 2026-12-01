@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>独立练习 · edge-学习通之神</title>
+<link rel="stylesheet" href="practice.css">
+<script defer src="quiz/core/00-namespace.js"></script>
+<script defer src="quiz/core/normalize.js"></script>
+<script defer src="quiz/import.js"></script>
+<script defer src="vendor/ocr/tesseract.min.js"></script>
+<script defer src="practice-assist.js"></script>
+<script defer src="practice-model.js"></script>
+<script defer src="practice.js"></script>
+<main>
+  <h1>独立练习</h1>
+  <p id="resume-note" hidden>开始新练习会切换当前页面。旧练习仍可通过原地址或最近练习恢复。<button id="resume-current" type="button">继续当前练习</button></p>
+  <details><summary>最近练习</summary><ul id="history"></ul><button id="history-refresh">刷新列表</button></details>
+  <details id="model-settings">
+    <summary>模型设置</summary>
+    <label>模式 <select id="model-mode"><option value="off">关闭</option><option value="direct">直连模型</option><option value="service">自建练习服务</option></select></label>
+    <div id="model-direct" hidden>
+      <label>API 地址 <input id="model-url" type="url" maxlength="2048" placeholder="https://api.example.com/v1"></label>
+      <label>模型 ID <input id="model-id" maxlength="160"></label>
+      <label>供应商 API Key <input id="model-key" type="password" autocomplete="off" maxlength="4096"></label>
+      <button id="model-reveal">显示 Key</button><button id="model-clear">清除 Key</button>
+    </div>
+    <p>直连 Key 仅发送到模型地址。自建服务令牌仅发送到练习服务，请在下方填写。</p>
+    <p id="model-endpoint"></p>
+    <button id="model-save">保存非敏感设置</button>
+    <button id="model-test">测试连接</button>
+    <button id="model-cancel" disabled>取消请求</button>
+    <button id="model-revoke">撤回主机权限</button>
+    <p id="model-status" role="status">未配置</p>
+  </details>
+  <label>导入本地题库（替换现有题库） <input id="bank-import" type="file" accept=".json,.csv"></label>
+  <form id="setup">
+    <label>题数 <input name="count" type="number" min="1" max="50" value="10" required></label>
+    <label>限时（分钟，0 表示不限时） <input name="minutes" type="number" min="0" max="180" value="0" required></label>
+    <details>
+      <summary>附加一道图片题</summary>
+      <label>仅上传题目区域 <input name="image" type="file" accept="image/png,image/jpeg,image/webp"></label>
+      <label>题型 <select name="questionType"><option value="single">单选</option><option value="multiple">多选</option><option value="judge">判断</option><option value="fill">填空</option><option value="short">简答</option></select></label>
+      <label>选择题选项（用于映射，每行一项） <textarea name="options" rows="3"></textarea></label>
+      <label>填空数量 <input name="blanks" type="number" min="1" max="26" value="1"></label>
+    </details>
+    <button>开始新练习</button>
+  </form>
+  <p id="status" role="status"></p>
+  <details>
+    <summary>练习辅助与远程服务</summary>
+    <label>自建服务 HTTPS 地址 <input id="service" type="url" placeholder="https://study.example.com"></label>
+    <label>服务配置的模型或 OCR 接收方 <input id="provider" type="text" maxlength="160" placeholder="使用远程模型或 OCR 时填写"></label>
+    <label>题库访问凭据（只存在本页） <input id="access" type="password" autocomplete="off"></label>
+    <label><input id="cloud" type="checkbox"> 使用云题库</label>
+    <label><input id="remote-ocr" type="checkbox"> 本地 OCR 无法识别时使用服务识别</label>
+    <label><input id="mock" type="checkbox"> 使用本地模拟题库</label>
+    <p id="consent">接收方：尚未配置。查询会发送题型、归一化题干和选项。开启远程识别还会发送题目图片，服务可能将请求转交其配置的模型或 OCR 供应商。</p>
+    <label><input id="authorize" type="checkbox"> 本次练习同意向该服务发送上述内容</label>
+    <button id="assist-start">开始辅助</button>
+    <button id="assist-stop" disabled>停止辅助</button>
+    <button id="assist-retry" disabled>重新查询本题</button>
+    <button id="assist-undo" disabled>撤销本次填答</button>
+    <p id="assist-status" role="status"></p>
+  </details>
+  <section id="attempt" hidden>
+    <p id="clock"></p>
+    <div id="question"></div>
+    <details>
+      <summary>获取模型建议</summary>
+      <p>仅发送本题文字、原始选项、题型和空数。测试连接使用固定示例。</p>
+      <pre id="model-preview"></pre>
+      <label><input id="model-consent" type="checkbox"> 同意向显示的端点发送本题内容</label>
+      <button id="model-request">获取模型建议</button>
+      <button id="model-apply" disabled>采纳到草稿</button>
+      <button id="model-undo" disabled>撤销采纳</button>
+      <p id="model-answer" role="status"></p>
+    </details>
+    <nav aria-label="练习操作">
+      <button id="previous">上一题</button>
+      <button id="next">下一题</button>
+      <button id="submit">交卷</button>
+      <button id="wrong" hidden>查看下一道错题</button>
+    </nav>
+  </section>
+</main>
+</html>

@@ -1,0 +1,16 @@
+:root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+:focus-visible { outline: 2px solid Highlight; outline-offset: 3px; }
+main { overflow-wrap: anywhere; }
+input, select, button { max-width: 100%; box-sizing: border-box; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+body { margin: 0; }
+main { max-width: 48rem; margin: 2rem auto; padding: 0 1rem; }
+section, form, details { border: 1px solid GrayText; border-radius: .75rem; padding: 1rem; margin: 1rem 0; }
+nav, form { display: flex; flex-wrap: wrap; gap: .75rem; align-items: end; }
+label { display: block; margin: .35rem 0; }
+button, input, textarea, select { font: inherit; }
+button { padding: .4rem .7rem; cursor: pointer; }
+input[type=number] { width: 5rem; }
+textarea { display: block; width: 100%; box-sizing: border-box; }
+img { display: block; max-width: 100%; max-height: 45vh; }
+li { margin-block: .5em; }

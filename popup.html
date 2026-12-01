@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>edge-学习通之神</title>
+  <link rel="stylesheet" href="popup.css">
+  <script defer src="popup.js"></script>
+  <script defer src="quiz/import.js"></script>
+  <script defer src="quiz/popup.js"></script>
+  <script defer src="study.js"></script>
+</head>
+<body>
+  <main>
+    <header class="card header" data-state="loading">
+      <div class="brand">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V7a4 4 0 0 1 4-4zm4 5v8l6-4z" fill="currentColor" fill-rule="evenodd"/></svg>
+        <h1>edge-学习通之神</h1>
+        <span class="badge state-label" data-error="异常" data-loading="加载中" data-ready="已连接" data-empty="无媒体">加载中</span>
+      </div>
+      <div class="status-row"><span class="indicator" aria-hidden="true"></span><p id="status" role="status" aria-live="polite"
+        data-disconnected="未连上播放器框架，请刷新课程页面。" data-timeout="播放器无响应，请重试。" data-loading="正在等待课程播放器加载。"
+        data-error="暂时无法读取课程页面。" data-empty="此章节暂未检测到视频或音频。"
+        data-study="可查找当前学习通页面的题目。" data-outside="请在当前标签页打开学习通。">正在查找课程视频…</p></div>
+      <div class="progress-line" hidden>
+        <div id="progress" role="progressbar" aria-label="当前视频进度" aria-valuemin="0" aria-valuemax="1" aria-valuenow="0"><span></span></div>
+        <span id="time"></span>
+      </div>
+      <button class="retry" type="button" hidden>重试</button>
+    </header>
+    <fieldset id="controls" class="card" hidden aria-label="课程播放控制">
+      <p id="media-info" data-error="加载错误" data-ended="播放结束" data-loading="播放器加载中"
+        data-buffering="缓冲中" data-paused="已暂停" data-playing="播放中"></p>
+      <label id="media-picker" hidden>当前控制的媒体 <select id="media-select"></select></label>
+      <div class="actions">
+        <button id="play" type="button">播放</button>
+        <button id="advance" type="button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 3 6 5-6 5zm8 0h2v10h-2z" fill="currentColor"/></svg>下一节</button>
+      </div>
+      <p id="feedback" role="alert" data-fallback="操作未完成，请重试。"></p>
+      <div class="actions track-controls">
+        <button id="mute-now" type="button">静音</button>
+        <button id="captions" type="button" title="切换播放器提供的字幕">字幕</button>
+      </div>
+      <label class="setting">
+        倍速
+        <select id="rate">
+          <option value="1">1×</option>
+          <option value="1.25">1.25×</option>
+          <option value="1.5">1.5×</option>
+          <option value="1.75">1.75×</option>
+          <option value="2">2×</option>
+        </select>
+        <span id="actual-rate"></span>
+      </label>
+      <div class="switches">
+        <label class="setting" title="在此标签页连续播放">连续播放<input id="continuous" type="checkbox"></label>
+        <label class="setting">自动静音<input id="mute" type="checkbox"></label>
+        <label class="setting" title="播完自动切到下一节">自动切章<input id="auto-next" type="checkbox"></label>
+        <label class="setting" title="切换标签页后尝试续播">切页续播<input id="resume" type="checkbox"></label>
+        <label class="setting" title="连续播放且开启自动切章时，跳过章节答题">自动跳过答题<input id="skip-quiz" type="checkbox"></label>
+      </div>
+      <p id="automation" role="status" hidden></p>
+      <div id="pdf-tasks" hidden>
+        <p id="pdf-summary"></p>
+        <ul id="pdf-links"></ul>
+      </div>
+    </fieldset>
+    <nav class="card actions" aria-label="学习工具"><a href="practice.html" target="_blank" rel="noopener">独立练习</a>
+      <a href="practice.html?settings=model" target="_blank" rel="noopener">模型设置</a>
+      <a href="overview.html" target="_blank" rel="noopener">课程总览</a></nav>
+    <section class="card tools-card" aria-label="复习工具">
+    <details id="study" name="popup-tools" hidden>
+      <summary>课程资料与复习 <span class="badge study-count">已收藏 0 个</span></summary>
+      <div class="panel-body">
+      <div class="actions">
+        <button id="find-resources" type="button">查看资料链接</button>
+        <button id="save-bookmark" type="button">收藏章节</button>
+      </div>
+      <ul id="resource-list"></ul>
+      <ul id="bookmark-list"></ul>
+      <div class="actions">
+        <select id="export-format" aria-label="复习导出格式">
+          <option value="md">Markdown</option>
+          <option value="csv">CSV（Excel）</option>
+          <option value="txt">纯文本</option>
+          <option value="doc">Word HTML</option>
+        </select>
+        <button id="export-review" type="button">导出本页题目</button>
+        <button id="export-bank" type="button">导出可导入题库</button>
+      </div>
+      <div class="actions">
+        <button id="export-diagnostics" type="button">导出播放诊断</button>
+        <button id="export-captions" type="button">导出字幕</button>
+      </div>
+      <p id="study-feedback" role="status" data-error="操作失败，请刷新学习通页面后重试。"
+        data-chapter="请先打开课程章节。" data-empty="本页未识别到可见题目。"
+        data-diagnostics="已导出本页播放状态和设置。" data-captions="播放器暂无已加载字幕，可以先开启字幕。"></p>
+      </div>
+    </details>
+    <details id="quiz" name="popup-tools" hidden>
+      <summary>本地题库 · 导入与查阅 <span class="badge bank-count">已装 0 条</span></summary>
+      <div class="panel-body">
+      <label class="bank-file">导入 JSON 或 CSV 题库<input id="bank" type="file" accept=".json,.csv,application/json,text/csv"></label>
+      <div class="actions">
+        <button id="preview" type="button">查找答案</button>
+      </div>
+      <p id="quiz-status" aria-live="polite" data-error="操作失败，请刷新课程页后重试。"
+        data-size="请选择不超过 8 MB 的题库。" data-format="无法读取题库，请检查文件格式和 CSV 表头。"
+        data-matching="正在匹配当前页面的题目…"></p>
+      <ol id="quiz-results" hidden></ol>
+      </div>
+    </details>
+    </section>
+  </main>
+</body>
+</html>
