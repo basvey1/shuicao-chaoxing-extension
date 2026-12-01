@@ -1,6 +1,7 @@
 'use strict';
 const model = name => document.getElementById('model-' + name);
 let modelRequest, suggestion, modelUndo, modelVersion = 0;
+let recipientInfo;
 const modelFields = ['mode', 'url', 'id', 'key'];
 const serviceFields = ['service', 'provider', 'access', 'authorize', 'cloud', 'remote-ocr'];
 
@@ -33,6 +34,7 @@ function invalidateModelQuestion() {
 
 function refreshModelSettings() {
   const config = modelSettings();
+  model('recipient').hidden = config.mode !== 'service';
   model('direct').hidden = model('mode').value !== 'direct';
   model('endpoint').textContent = config.endpoint || (model('mode').value === 'off' ? '' : '请填写有效的 HTTPS 地址，去掉账号、查询串和片段。');
   model('status').textContent = config.endpoint && config.key && (config.mode === 'service' || config.id) ? '已配置' : '未配置';
@@ -47,7 +49,11 @@ function questionPayload() {
 
 function refreshModelQuestion() {
   const payload = questionPayload();
-  model('preview').textContent = payload ? JSON.stringify(payload, null, 2) : '请先打开练习并识别题干。';
+  const config = modelSettings();
+  const recipient = config.mode === 'service' ?
+    '\n服务端确认的上游：' + (recipientInfo && recipientInfo.endpoint === config.endpoint && recipientInfo.model || '未确认') : '';
+  model('preview').textContent = payload ? (config.endpoint || '未配置端点') + recipient + '\n' +
+    JSON.stringify(payload, null, 2) : '请先打开练习并识别题干。';
   model('request').disabled = !payload || Boolean(attempt?.result);
 }
 
@@ -120,8 +126,7 @@ async function requestModel(test) {
         { role: 'system', content: 'Return one JSON object with type and values (array of strings). Use the exact option text. Do not invent an answer if unsure.' },
         { role: 'user', content: JSON.stringify(payload) }
       ] };
-    } else body = { ...payload, rawStem: payload.stem, rawOptions: payload.options,
-      stem: CXCore.normalizeQuestion(payload.stem), options: payload.options.map(CXCore.normalizeOptionText) };
+    } else body = payload;
     const response = await fetch(config.endpoint, { method: 'POST', redirect: 'error', credentials: 'omit',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + config.key },
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]), body: JSON.stringify(body) });
@@ -153,9 +158,11 @@ async function requestModel(test) {
 for (const id of modelFields) model(id).addEventListener('input', () => {
   invalidateModelQuestion();
   refreshModelSettings();
+  refreshModelQuestion();
 });
 for (const id of serviceFields) assistNode(id).addEventListener('input', () => {
-  if (model('mode').value === 'service') { invalidateModelQuestion(); refreshModelSettings(); }
+  if (['service', 'access'].includes(id)) { recipientInfo = undefined; describeServiceConsent(); }
+  if (model('mode').value === 'service') { invalidateModelQuestion(); refreshModelSettings(); refreshModelQuestion(); }
 });
 model('consent').onchange = () => { if (!model('consent').checked) invalidateModelQuestion(); };
 model('reveal').onclick = () => {
@@ -178,6 +185,31 @@ model('save').onclick = async () => {
     model('status').textContent += ' · 已保存非敏感设置';
   } catch { model('status').textContent = '无法保存设置，请重试。'; }
 };
+model('recipient').onclick = async () => {
+  const config = modelSettings();
+  if (config.mode !== 'service' || !config.endpoint || !config.key) {
+    model('status').textContent = '请先填写自建服务与访问令牌。';
+    return;
+  }
+  const version = modelVersion;
+  try {
+    const origins = [originPermission(config.endpoint)];
+    if (!await chrome.permissions.request({ origins }) || version !== modelVersion) return;
+    const response = await fetch(new URL('/v1/recipients', config.endpoint), {
+      method: 'POST', headers: {'Content-Type': 'application/json', Authorization: 'Bearer ' + config.key},
+      body: '{}', credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(6000)
+    });
+    const data = response.ok ? await boundedJson(response) : null;
+    if (version !== modelVersion || !await chrome.permissions.contains({ origins }) || version !== modelVersion) return;
+    const host = value => typeof value === 'string' && /^[a-z0-9.-]{1,253}$/i.test(value) ? value : null;
+    recipientInfo = { endpoint: config.endpoint, model: host(data?.model), ocr: host(data?.ocr) };
+    model('status').textContent = recipientInfo.model ? '已查询服务端配置。' : '服务端未确认模型上游。';
+    refreshModelQuestion();
+    describeServiceConsent();
+  } catch {
+    if (version === modelVersion) model('status').textContent = '无法查询上游，接收方未确认。';
+  }
+};
 model('test').onclick = () => void requestModel(true);
 model('request').onclick = () => void requestModel(false);
 model('cancel').onclick = () => {
@@ -185,12 +217,28 @@ model('cancel').onclick = () => {
   model('status').textContent = '请求已取消。';
   model('answer').textContent = '请求已取消。';
 };
+async function refreshHostPermissions() {
+  const select = model('permissions');
+  const previous = select.value;
+  const { origins = [] } = await chrome.permissions.getAll();
+  const hosts = origins.filter(origin => !['https://*.chaoxing.com/*'].includes(origin));
+  select.replaceChildren(new Option('请选择主机', ''), ...hosts.map(origin => new Option(origin, origin)));
+  if (hosts.includes(previous)) select.value = previous;
+}
 model('revoke').onclick = async () => {
-  const { endpoint } = modelSettings();
+  const host = model('permissions').value;
+  if (!host) return model('status').textContent = '请选择要撤回的主机。';
   invalidateModelQuestion();
-  if (endpoint) await chrome.permissions.remove({ origins: [originPermission(endpoint)] });
-  model('status').textContent = '权限已撤回，下次发送需重新授权。';
+  try {
+    const origins = [host];
+    await chrome.permissions.remove({ origins });
+    model('status').textContent = await chrome.permissions.contains({ origins }) ? '该权限仍有效。' : '已撤回所选权限。';
+    await refreshHostPermissions();
+  } catch { model('status').textContent = '撤回权限失败。'; }
 };
+chrome.permissions.onAdded.addListener(() => void refreshHostPermissions());
+chrome.permissions.onRemoved.addListener(() => void refreshHostPermissions());
+void refreshHostPermissions();
 model('apply').onclick = async () => {
   const item = suggestion;
   if (!item || item.version !== modelVersion || item.attemptId !== attempt?.attemptId || index !== item.target ||
@@ -206,7 +254,7 @@ model('apply').onclick = async () => {
     attempt?.drafts[index]?.revision !== item.revision) return;
   const source = ('模型建议 · ' + item.modelId).slice(0, 200);
   model('apply').disabled = true;
-  await save(item.answer.values, source, inputVersion, { source, verified: false });
+  if (!await save(item.answer.values, source, inputVersion, { source, verified: false }, undefined, item)) return;
   if (item.version !== modelVersion || attempt.drafts[index].revision !== item.revision + 1 ||
     attempt.drafts[index].source !== source) return;
   suggestion = undefined;
@@ -219,17 +267,21 @@ model('undo').onclick = async () => {
   const item = modelUndo;
   if (!item || item.version !== modelVersion || index !== item.target || attempt.drafts[index].revision !== item.revision) return;
   modelUndo = undefined;
-  await save(item.previous.values, item.previous.source, inputVersion, item.previous.reference || {});
+  if (!await save(item.previous.values, item.previous.source, inputVersion, item.previous.reference || {}, undefined, item)) return;
   render();
   model('undo').disabled = true;
   model('answer').textContent = '已撤销采纳。';
 };
 chrome.permissions.onRemoved.addListener(() => {
+  recipientInfo = undefined;
   invalidateModelQuestion();
+  refreshModelQuestion();
+  describeServiceConsent();
   model('status').textContent = '主机权限已变化，请重新授权。';
 });
 if (location.search === '?settings=model') model('settings').open = true;
 void chrome.storage.local.get('practiceModelSettings').then(({ practiceModelSettings: saved }) => {
   for (const id of modelFields.filter(id => id !== 'key')) if (saved?.[id] && !model(id).value.trim().replace(/^off$/, '')) model(id).value = saved[id];
   refreshModelSettings();
+  refreshModelQuestion();
 });

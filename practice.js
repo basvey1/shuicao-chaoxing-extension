@@ -6,6 +6,7 @@ const titles = { single: '单选', multiple: '多选', judge: '判断', fill: '�
 const grades = { correct: '正确', incorrect: '未答对', unanswered: '未答', self: '待自评', missing: '缺参考答案', conflict: '参考答案冲突' };
 let attempt, index = 0, ticking = false;
 const draftConflicts = new Map();
+const localRevisions = new Map();
 let writes = Promise.resolve();
 let inputVersion = 0;
 
@@ -32,17 +33,45 @@ function queue(action) {
   return writes;
 }
 
-function save(values, source = '', expected, reference, signal) {
+function save(values, source = '', expected, reference, signal, condition) {
   const target = index;
   const attemptId = attempt.attemptId;
+  const seen = attempt.drafts[target].revision;
+  const key = attemptId + ':' + target;
+  let saved = false;
   return queue(async () => {
-    if (signal?.aborted || attempt.attemptId !== attemptId || (expected != null && expected !== inputVersion)) return;
-    const { attempt: updated, stale } = await practice('draft', { index: target, values, source, reference,
-      revision: attempt.drafts[target].revision });
-    adopt(updated);
-    if (stale) draftConflicts.set(attemptId + ':' + target, values);
-    if (stale || attempt.result) render();
-  });
+    if (signal?.aborted || attempt?.attemptId !== attemptId || (expected != null && expected !== inputVersion)) return;
+    if (draftConflicts.has(key) && !condition?.replace) {
+      if (expected != null) {
+        status.textContent = '此题有未保存的手动输入，请先处理草稿冲突。';
+        return;
+      }
+      draftConflicts.set(key, values);
+      if (index === target) render();
+      return;
+    }
+    const own = localRevisions.get(key);
+    const revision = condition?.revision ?? (own && own.from <= seen && seen <= own.to ? own.to : seen);
+    try {
+      const { attempt: updated, stale } = await practice('draft', { index: target, values, source, reference, revision });
+      if (!updated) throw new Error('练习记录已不可用。');
+      adopt(updated);
+      if (stale || updated.result) {
+        localRevisions.delete(key);
+        if (expected == null) draftConflicts.set(key, values);
+        else status.textContent = '草稿已变化，未应用本次操作。';
+        if (index === target) render();
+        return;
+      }
+      localRevisions.set(key, { from: condition ? revision : own?.from ?? seen, to: updated.drafts[target].revision });
+      draftConflicts.delete(key);
+      saved = true;
+    } catch (error) {
+      if (expected == null) draftConflicts.set(key, values);
+      if (index === target) render();
+      status.textContent = '保存失败：' + error.message;
+    }
+  }).then(() => saved);
 }
 
 function render() {
@@ -56,9 +85,13 @@ function render() {
   byId('next').disabled = index === attempt.questions.length - 1;
   byId('submit').disabled = Boolean(result);
   if (result && (assistSettings || modelRequest)) assistNode('assist-stop').click();
+  const focused = document.activeElement;
+  const savedField = [...holder.querySelectorAll("input, textarea")].indexOf(focused);
+  const selection = savedField >= 0 && focused.selectionStart != null ? [focused.selectionStart, focused.selectionEnd] : null;
   holder.replaceChildren(element('p', `第 ${index + 1} / ${attempt.questions.length} 题 · ${titles[question.type]}`));
   const stem = element('h2', question.stem || question.recognizedStem);
   stem.id = 'stem';
+  stem.tabIndex = -1;
   const region = element('div');
   region.id = 'prompt-region';
   region.append(stem);
@@ -98,16 +131,17 @@ function render() {
     holder.append(label);
   }
   if (draft.source) holder.append(element('p', `填答来源：${draft.source}`));
+  if (question.lossyStem) holder.append(element('p', '旧题库缺少原始题干，请重新导入或手动核对。'));
   const conflictKey = attempt.attemptId + ':' + index;
   const unsaved = draftConflicts.get(conflictKey);
   if (unsaved) {
-    const warning = element('p', '另一窗口已保存此题。上面显示已保存答案，下面保留此窗口未保存的输入。');
+    const warning = element('p', '上面显示已保存答案，下面保留此窗口未保存的输入。');
+    warning.setAttribute('role', 'status');
     const yours = element('pre', unsaved.join('\n'));
     const reuse = element('button', '用我的输入替换');
     reuse.disabled = Boolean(result);
     reuse.onclick = async () => {
-      draftConflicts.delete(conflictKey);
-      await save(unsaved);
+      await save(unsaved, '', undefined, undefined, undefined, { revision: draft.revision, replace: true });
       render();
     };
     holder.append(warning, yours, reuse);
@@ -135,6 +169,10 @@ function render() {
       label.append(select);
       holder.append(label);
     }
+  }
+  if (!result && fields[savedField]) {
+    fields[savedField].focus({preventScroll: true});
+    if (selection) fields[savedField].setSelectionRange(...selection);
   }
   refreshModelQuestion();
   byId('wrong').hidden = !result?.rows.some(row => ['incorrect', 'unanswered'].includes(row));
@@ -171,6 +209,7 @@ function move(step) {
     index = next;
     sessionStorage.setItem('practice-index:' + attempt.attemptId, String(index));
     render();
+    byId("stem")?.focus();
     if (assistSettings) void assistQuestion();
   });
 }
@@ -194,8 +233,11 @@ byId('wrong').onclick = () => {
   }
 };
 byId('resume-current').onclick = () => holder.querySelector('input, textarea, button')?.focus();
+let historyPage = 0;
 async function refreshHistory() {
-  const { history } = await practice('history');
+  const { history, hasMore } = await practice('history', {page: historyPage});
+  byId("history-prev").disabled = !historyPage;
+  byId("history-next").disabled = !hasMore;
   byId('history').replaceChildren(...history.map(item => {
     const row = element('li');
     const link = element('a', `${item.count} 题 · ${item.ended ? '已交卷' : '进行中'} · ${item.created ? new Date(item.created).toLocaleString() : item.id.slice(0, 8)}`);
@@ -203,11 +245,12 @@ async function refreshHistory() {
     link.target = '_blank';
     link.rel = 'noopener';
     row.append(link);
-    if (item.ended && item.id !== attempt?.attemptId) {
-      const remove = element('button', '删除');
+    {
+      const remove = element('button', item.ended ? '删除' : '放弃练习');
       remove.onclick = () => queue(async () => {
-        if (!confirm('删除这次已交卷练习？')) return;
+        if (!confirm(item.ended ? '删除这次已交卷练习？' : '放弃这次练习并删除草稿？')) return;
         await practice('delete', { attemptId: item.id, confirmed: true });
+        if (item.id === attempt?.attemptId) { invalidateModelQuestion(); assistJob?.abort(); adopt(null); window.history.replaceState(null, '', location.pathname + location.search); render(); }
         await refreshHistory();
       });
       row.append(' ', remove);
@@ -216,6 +259,8 @@ async function refreshHistory() {
   }));
   if (!history.length) byId('history').append(element('li', '暂无练习记录。'));
 }
+byId('history-prev').onclick = () => queue(async () => { historyPage = Math.max(0, historyPage - 1); await refreshHistory(); });
+byId('history-next').onclick = () => queue(async () => { historyPage++; await refreshHistory(); });
 byId('history-refresh').onclick = () => queue(refreshHistory);
 byId('bank-import').onchange = event => {
   const input = event.currentTarget;

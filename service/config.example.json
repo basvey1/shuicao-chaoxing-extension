@@ -1,0 +1,8 @@
+{
+  "port": 8787,
+  "bankFile": "./service-bank.json",
+  "extensionOrigins": [],
+  "accounts": [],
+  "model": null,
+  "ocrUrl": null
+}

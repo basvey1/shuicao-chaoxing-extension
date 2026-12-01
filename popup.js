@@ -99,7 +99,7 @@ function render({ detection, ok, video, media = [], count, course, site, endedCo
   const addresses = JSON.stringify(taskPoints.map(task => [task.taskId, task.url, task.reader]));
   if (pdfLinks.dataset.addresses !== addresses) {
     setAttr(pdfLinks, 'data-addresses', addresses);
-    write(() => pdfLinks.replaceChildren(...taskPoints.map(({ url, reader }, index) => {
+    write(() => pdfLinks.replaceChildren(...taskPoints.map(({ url, reader, progress: reading }, index) => {
       const item = document.createElement('li');
       const link = document.createElement('a');
       if (URL.canParse(url)) {
@@ -114,6 +114,9 @@ function render({ detection, ok, video, media = [], count, course, site, endedCo
       if (reader) {
         const button = document.createElement('button');
         button.type = 'button';
+        button.textContent = reading?.running ? '暂停自动阅读' : '开始自动阅读';
+        button.dataset.running = String(Boolean(reading?.running));
+        button.disabled = !reading;
         button.addEventListener('click', () => act('pdfRead', { reader, enabled: button.dataset.running !== 'true' }));
         item.append(button);
       }
@@ -132,6 +135,7 @@ function render({ detection, ok, video, media = [], count, course, site, endedCo
     setText(info, parts.join(' · ') || '可开始自动阅读。');
     const button = row.querySelector('button');
     if (button) {
+      set(button, 'disabled', !reading);
       setText(button, reading?.running ? '暂停自动阅读' : '开始自动阅读');
       setAttr(button, 'data-running', String(Boolean(reading?.running)));
     }

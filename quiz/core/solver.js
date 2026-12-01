@@ -428,6 +428,7 @@
     const answers = new Map();
     const sources = new Set();
     for (const candidate of candidates) {
+      if (candidate.lossyStem) continue;
       if (candidate.options?.length && options(candidate.options) !== options(q.options)) continue;
       const mapped = candidate.choice && candidate.options?.length ? {
         ...candidate, choice: candidate.choice.map(key => candidate.options.find(option => option.key === key)?.text || key)

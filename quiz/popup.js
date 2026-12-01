@@ -48,6 +48,7 @@
       `识别 ${result.total} 题，精确匹配 ${matchCount} 题。可查看参考结果。` :
       !result.responded && result.missingFrames ? '题目框架未响应，请刷新后重试。' : '当前页面未识别到可见题目。');
     if (result.missingFrames) status.append(` 有 ${result.missingFrames} 个框架未响应。`);
+    if (result.lossyEntries) status.append(` 有 ${result.lossyEntries} 条旧记录缺少原始题干，请重新导入或手动核对。`);
     for (const conflict of result.conflicts || []) {
       const item = document.createElement('li');
       item.textContent = `参考答案冲突 · ${conflict.stem} · ${conflict.sources.join('、')}`;

@@ -34,21 +34,27 @@
 
   function normEntry(raw, fallbackIndex) {
     if (!raw || typeof raw !== "object") return null;
-    const stem = NS.normalizeQuestion(raw.stem !== undefined && raw.stem !== null ? raw.stem : raw.topic);
+    const original = raw.rawStem || raw.stem || raw.topic;
+    const stem = NS.normalizeQuestion(original);
     if (!stem) return null;
     const entry = {
       id: raw.id !== undefined && raw.id !== null ? toStr(raw.id) : "idx-" + fallbackIndex,
       stem: stem,
       type: coerceType(raw.type)
     };
-    entry.rawStem = typeof raw.rawStem === "string" ? raw.rawStem : toStr(raw.stem ?? raw.topic);
+    entry.rawStem = toStr(original);
+    entry.normalizeVersion = NS.NORMALIZE_VERSION;
+    if (raw.lossyStem || (raw.normalizeVersion && raw.normalizeVersion !== NS.NORMALIZE_VERSION && !raw.rawStem) ||
+      (!raw.rawStem && raw.id && raw.stem === stem && /^[\p{L}\p{N}]+$/u.test(stem))) entry.lossyStem = true;
+    if (raw.caseSensitive === true || raw.caseSensitive === "true") entry.caseSensitive = true;
     if (Array.isArray(raw.options)) entry.options = raw.options.slice(0, 26).map((value, idx) => ({
       key: toStr(value?.key || String.fromCharCode(65 + idx)),
       text: toStr(value?.text ?? value)
     })).filter(option => option.text);
     const choice = coerceList(raw.choice);
     if (choice.length) entry.choice = choice;
-    const blanks = coerceList(raw.blanks);
+    const blanks = Array.isArray(raw.blanks) ? raw.blanks.map(toStr) :
+      typeof raw.blanks === "string" && raw.blanks ? raw.blanks.split(/[,，、;；\/|\n\r\t]/).map(value => value.trim()) : [];
     if (blanks.length) entry.blanks = blanks;
     if (typeof raw.text === "string" && raw.text.trim() !== "") entry.text = raw.text;
     if (typeof raw.source === "string") entry.source = raw.source;
@@ -111,6 +117,7 @@
     return index && Array.isArray(index.entries) ? index.entries.length : 0;
   }
 
+  NS.normalizeBankEntry = normEntry;
   NS.buildIndex = buildIndex;
   NS.addEntry = addEntry;
   NS.size = size;

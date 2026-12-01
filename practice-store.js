@@ -10,32 +10,56 @@ const judgeAnswer = value => {
 function practiceKey(question, values) {
   if (!Array.isArray(values)) return '';
   if (question.type === 'judge') return values.length === 1 ? judgeAnswer(values[0]) : '';
-  const answer = values.map(normalizedAnswer);
+  const compare = question.type === "fill" && question.caseSensitive ?
+    value => String(value ?? "").normalize("NFKC").trim().replace(/\s+/g, " ") : normalizedAnswer;
+  const answer = values.map(["single", "multiple"].includes(question.type) ? CXCore.normalizeOptionText : compare);
   if (!answer.length || answer.some(value => !value)) return '';
   if (question.type === 'fill' && answer.length !== question.blanks) return '';
   if (question.type === 'single' && answer.length !== 1) return '';
   if (question.type === 'short' && answer.length !== 1) return '';
   if (['single', 'multiple'].includes(question.type)) {
     if (new Set(answer).size !== answer.length ||
-      (question.options.length && answer.some(value => !question.options.some(option => normalizedAnswer(option) === value)))) return '';
+      (question.options.length && answer.some(value => !question.options.some(option => CXCore.normalizeOptionText(option) === value)))) return '';
     answer.sort();
   }
   return JSON.stringify(answer);
 }
 
-function buildPractice(entries, limit) {
+function normalizedBank(entries) {
+  return entries.map((entry, index) => entry?.normalizeVersion === CXCore.NORMALIZE_VERSION ? entry :
+    CXCore.normalizeBankEntry(entry, index)).filter(Boolean);
+}
+
+function buildPractice(entries, limit, sampleRandomly = true) {
+  entries = normalizedBank(entries);
+  const legacyChoices = new Map();
+  const optionVersions = new Map();
   const groups = new Map();
-  for (const [position, entry] of entries.entries()) {
-    if (!practiceTypes.has(entry.type)) continue;
-    const options = entry.options?.map(option => normalizedAnswer(option.text)).sort();
+  for (const entry of entries) {
+    if (!practiceTypes.has(entry.type) || (!entry.lossyStem && !validBankEntry(entry))) continue;
+    const options = entry.options?.map(option => CXCore.normalizeOptionText(option.text)).sort();
     const shape = entry.type === 'fill' ? entry.blanks?.length :
-      ['single', 'multiple'].includes(entry.type) ? (options?.length ? options : ['legacy', position]) : null;
+      ['single', 'multiple'].includes(entry.type) ? (options?.length ? options : ['legacy']) : null;
+    const family = JSON.stringify([entry.type, entry.stem]);
+    if (['single', 'multiple'].includes(entry.type)) {
+      if (options?.length) {
+        if (!optionVersions.has(family)) optionVersions.set(family, []);
+        optionVersions.get(family).push(entry);
+      }
+      else {
+        if (!legacyChoices.has(family)) legacyChoices.set(family, []);
+        legacyChoices.get(family).push(entry);
+      }
+    }
     const key = JSON.stringify([entry.type, entry.stem, shape]);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(entry);
   }
-  const sample = [...groups.values()];
-  for (let i = sample.length - 1; i > 0; i--) {
+  const sample = [...groups.values()].filter(group => {
+    const entry = group[0];
+    return entry.options?.length || !optionVersions.has(JSON.stringify([entry.type, entry.stem]));
+  });
+  for (let i = sampleRandomly ? sample.length - 1 : 0; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [sample[i], sample[j]] = [sample[j], sample[i]];
   }
@@ -43,19 +67,34 @@ function buildPractice(entries, limit) {
     const first = group[0];
     const options = first.type === 'judge' ? ['正确', '错误'] : ['single', 'multiple'].includes(first.type) ?
       [...new Set(first.options?.map(item => item.text) || [])] : [];
-    const question = { type: first.type, stem: first.rawStem || first.stem, options,
+    const question = { caseSensitive: group.some(entry => entry.caseSensitive), type: first.type, stem: first.rawStem || first.stem, options,
       blanks: first.type === 'fill' ? first.blanks?.length || 1 : 0 };
     const matches = new Map();
-    for (const entry of group) {
+    const family = JSON.stringify([first.type, first.stem]);
+    const legacy = first.options?.length ? legacyChoices.get(family) || [] : [];
+    let uncertain = false;
+    for (const entry of [...group, ...legacy]) {
+      if (entry.lossyStem || (entry.type === "fill" && !entry.blanks?.every(value => value.trim()))) {
+        if (legacy.includes(entry)) uncertain = true;
+        continue;
+      }
       const values = entry.type === 'fill' ? entry.blanks : entry.type === 'short' ? [entry.text] :
         entry.choice || [entry.text];
-      const mapped = values?.map(value => entry.options?.find(option => option.key === value)?.text ?? value);
+      const mapped = values?.map(value => (entry.options?.length ? entry.options : first.options)
+        ?.find(option => option.key === value)?.text ?? value);
       const answer = question.type === 'judge' ? [judgeAnswer(mapped?.[0])] : mapped;
       const shape = question.type === 'fill' && answer?.length ? { ...question, blanks: answer.length } : question;
       const key = practiceKey(shape, answer);
+      if (legacy.includes(entry) && values?.some(value =>
+        new Set((optionVersions.get(family) || group).map(candidate => CXCore.normalizeOptionText(
+          candidate.options?.find(option => option.key === value)?.text ?? value
+        ))).size > 1)) uncertain = true;
+      if (!key && legacy.includes(entry)) uncertain = true;
       if (key && !matches.has(key)) matches.set(key, { values: answer, source: entry.source || '本地题库' });
     }
     question.matches = [...matches.values()];
+    question.conflict = uncertain || matches.size > 1;
+    question.lossyStem = group.some(entry => entry.lossyStem);
     return question;
   });
 }
@@ -94,6 +133,7 @@ function settlePractice(attempt, now, trigger) {
     const response = practiceKey(question, draft?.values);
     const matches = question.matches.length ? question.matches : draft?.reference?.verified ? [draft.reference] : [];
     if (question.type === 'short') return 'self';
+    if (question.conflict || draft?.lookupConflict) return 'conflict';
     if (!matches.length) return 'missing';
     if (matches.length > 1) return 'conflict';
     if (!response) return 'unanswered';
@@ -105,7 +145,7 @@ function settlePractice(attempt, now, trigger) {
 
 async function practiceAction(message) {
   if (message.action === 'lookup') {
-    const { type, stem } = message.query || {};
+    const { type, stem, blanks } = message.query || {};
     const db = await openPractice();
     let quizBank;
     try {
@@ -120,10 +160,16 @@ async function practiceAction(message) {
       });
     } finally { db.close(); }
     const { options } = message.query || {};
-    const entries = quizBank.filter(entry => entry.type === type && entry.stem === stem &&
-      (!entry.options?.length || JSON.stringify(entry.options.map(option => CXCore.normalizeOptionText(option.text)).sort()) ===
-        JSON.stringify((options || []).slice().sort())));
-    return { matches: (buildPractice(entries, 1)[0]?.matches || []).map(match => ({ ...match, type, version: '快照' })) };
+    const entries = normalizedBank(quizBank).filter(entry => !entry.lossyStem && entry.type === type && entry.stem === stem &&
+      (type !== "fill" || entry.blanks?.length === blanks));
+    const requestedOptions = JSON.stringify((options || []).slice().sort());
+    const questions = buildPractice(entries, entries.length, false).filter(question =>
+      !['single', 'multiple'].includes(type) || !question.options.length ||
+      JSON.stringify(question.options.map(CXCore.normalizeOptionText).sort()) === requestedOptions);
+    const matches = questions.flatMap(item => item.matches);
+    const unique = new Map(matches.map(match => [JSON.stringify(type === 'multiple' ?
+      match.values.map(CXCore.normalizeOptionText).sort() : match.values), match]));
+    return { conflict: questions.some(item => item.conflict) || unique.size > 1, matches: [...unique.values()].map(match => ({ ...match, type, version: "快照" })) };
   }
   let fresh;
   let snapshot;
@@ -151,7 +197,7 @@ async function practiceAction(message) {
   const db = await openPractice();
   try {
     const result = await new Promise((resolve, reject) => {
-      const tx = db.transaction(snapshot ? ['attempts', 'bankSnapshots', 'attemptMeta'] : ['attempts', 'attemptMeta'], 'readwrite');
+      const tx = db.transaction(snapshot || message.action === 'delete' ? ['attempts', 'bankSnapshots', 'attemptMeta'] : ['attempts', 'attemptMeta'], 'readwrite');
       const store = tx.objectStore('attempts');
       const meta = tx.objectStore('attemptMeta');
       function updateMeta(attempt) {
@@ -166,11 +212,22 @@ async function practiceAction(message) {
           const attempt = event.target.result;
           if (!attempt) { response = { attempt: null }; return; }
           settlePractice(attempt, Date.now(), message.action);
-          if (message.action === 'delete' && message.confirmed === true && attempt.result) {
+          if (message.action === 'delete' && message.confirmed === true) {
             store.delete(id);
             meta.delete(id);
-            store.get('latest').onsuccess = latest => { if (latest.target.result === id) store.delete('latest'); };
-            response = { ok: true };
+            meta.getAll().onsuccess = event => {
+              const latest = event.target.result.sort((a, b) => b.created - a.created)[0];
+              if (latest) store.put(latest.id, 'latest');
+              else store.delete('latest');
+            };
+            const cursor = store.openCursor();
+            cursor.onsuccess = () => {
+              const row = cursor.result;
+              if (!row) { tx.objectStore('bankSnapshots').delete(attempt.bankVersion); return; }
+              if (row.value?.bankVersion === attempt.bankVersion) return;
+              row.continue();
+            };
+            response = { ok: true, deleted: id };
             return;
           }
           const draft = Number.isInteger(message.index) && attempt.drafts[message.index];
@@ -181,11 +238,16 @@ async function practiceAction(message) {
               question.options = [...new Set(message.options.slice(0, 26).map(value => String(value).trim().slice(0, 8000)))].filter(Boolean);
             }
             if (typeof message.stem === 'string') question.recognizedStem = message.stem.slice(0, 8000);
+            draft.revision += 1;
           }
           if (attempt.result?.rows[message.index] === 'self' && message.action === 'selfReview' &&
             ['correct', 'partial', 'incorrect', ''].includes(message.value)) {
             attempt.selfReview ||= {};
             attempt.selfReview[message.index] = message.value;
+          }
+          if (!attempt.result && draft && message.action === 'lookupConflict' && draft.revision === message.revision) {
+            draft.lookupConflict = true;
+            delete draft.reference;
           }
           if (!attempt.result && draft && message.action === 'draft') {
             if (draft.revision !== message.revision) {
@@ -217,7 +279,9 @@ async function practiceAction(message) {
         response = { attempt: fresh };
       } else if (message.action === 'history') {
         meta.getAll().onsuccess = event => {
-          response = { history: event.target.result.sort((a, b) => b.created - a.created).slice(0, 30) };
+          const start = Math.max(0, Number(message.page) || 0) * 30;
+          const rows = event.target.result.sort((a, b) => b.created - a.created);
+          response = { history: rows.slice(start, start + 30), hasMore: rows.length > start + 30 };
         };
       } else if (typeof message.attemptId === 'string' && /^[a-f\d-]{36}$/i.test(message.attemptId)) load(message.attemptId);
       else store.get('latest').onsuccess = event => {
@@ -229,6 +293,7 @@ async function practiceAction(message) {
       (fresh || message.action === 'open')) {
       await chrome.alarms.create('practice:' + result.attempt.attemptId, { when: result.attempt.deadline }).catch(() => {});
     }
+    if (result?.deleted) await chrome.alarms.clear('practice:' + result.deleted).catch(() => {});
     if (result?.attempt?.result) await chrome.alarms.clear('practice:' + result.attempt.attemptId).catch(() => {});
     return result;
   } finally { db.close(); }

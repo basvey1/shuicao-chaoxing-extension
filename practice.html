@@ -14,7 +14,7 @@
 <main>
   <h1>独立练习</h1>
   <p id="resume-note" hidden>开始新练习会切换当前页面。旧练习仍可通过原地址或最近练习恢复。<button id="resume-current" type="button">继续当前练习</button></p>
-  <details><summary>最近练习</summary><ul id="history"></ul><button id="history-refresh">刷新列表</button></details>
+  <details><summary>最近练习</summary><ul id="history"></ul><button id="history-prev">上一页</button><button id="history-next">下一页</button><button id="history-refresh">刷新列表</button></details>
   <details id="model-settings">
     <summary>模型设置</summary>
     <label>模式 <select id="model-mode"><option value="off">关闭</option><option value="direct">直连模型</option><option value="service">自建练习服务</option></select></label>
@@ -27,8 +27,10 @@
     <p>直连 Key 仅发送到模型地址。自建服务令牌仅发送到练习服务，请在下方填写。</p>
     <p id="model-endpoint"></p>
     <button id="model-save">保存非敏感设置</button>
+    <button id="model-recipient" hidden>查询服务端接收方</button>
     <button id="model-test">测试连接</button>
     <button id="model-cancel" disabled>取消请求</button>
+    <label>已授权主机 <select id="model-permissions"></select></label>
     <button id="model-revoke">撤回主机权限</button>
     <p id="model-status" role="status">未配置</p>
   </details>

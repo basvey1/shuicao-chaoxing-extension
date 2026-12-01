@@ -22,6 +22,28 @@ async function settings(tabId) {
     ...(await chrome.storage.session.get(key))[key] };
 }
 
+const settingsWrites = new Map();
+const automaticPlays = new Map();
+const automaticAdvances = new Map();
+function cancelAutomaticPlays(tabId, feature) {
+  for (const [id, operation] of automaticPlays) {
+    if (operation.tabId !== tabId || (feature && operation.feature !== feature)) continue;
+    automaticPlays.delete(id);
+    void send(tabId, operation.video.frame, { type: 'cancelPlay', id: operation.video.id, operationId: id });
+  }
+}
+function updateSettings(tabId, patch) {
+  const next = (settingsWrites.get(tabId) || Promise.resolve()).catch(() => {}).then(async () => {
+    const updated = { ...await settings(tabId), ...patch };
+    await chrome.storage.session.set({ [settingsKey(tabId)]: updated });
+    return updated;
+  });
+  settingsWrites.set(tabId, next);
+  const clear = () => { if (settingsWrites.get(tabId) === next) settingsWrites.delete(tabId); };
+  next.then(clear, clear);
+  return next;
+}
+
 async function exchange(tabId, frame, message) {
   if (!frame.documentId) return { ok: false, code: 'no-frame' };
   let timer;
@@ -136,6 +158,13 @@ async function inspect(tabId) {
     !playerFrames.length && !documents.length && !videos.length && !quizTasks.length &&
     !states.some(state => state?.pendingTask || state?.quiz || state?.blocked);
   const chapterContentId = JSON.stringify(chapterFrames.map(({ frame }) => frame.documentId));
+  const quizNotReady = results.some(({ frame, state }) => state?.quizFrames?.some(embed => {
+    const children = results.filter(child => child.frame.parentFrameId === frame.frameId && child.frame.url === embed.url);
+    const match = children.find(child => child.state?.framePosition === embed.position);
+    return !match?.state?.quizReady;
+  })) || results.some(({ frame, state }) => pathMatches(frame, /\/(?:ananas\/modules\/work\/index\.html|work\/(?:doHomeWorkNew|dowork))\/?$/i) && !state?.quizReady);
+  const unsafeToAdvance = quizNotReady || chapterFrames.some(({ state }) => !state?.chapterLoaded || state.unaccountedTask) ||
+    required.some(({ state }) => !state || state.code);
   const missingFrames = required.filter(({ state }) => !state || state.code === 'no-frame').length;
   const waitingForPlayer = playerFrames.some(frame => !completedPlayers.has(frame.frameId) &&
     !videos.some(video => video.frame.frameId === frame.frameId || video.frame.parentFrameId === frame.frameId));
@@ -164,7 +193,7 @@ async function inspect(tabId) {
     playerFrames.every(frame => completedPlayers.has(frame.frameId)) &&
     videos.every(video => video.completed) && taskPoints.every(item => item.completed) &&
     !states.some(state => state?.pendingTask || state?.quiz || state?.blocked) && !quizTasks.length;
-  return { top, next: Boolean(page?.next), videos, results, chapterMarker, emptyChapter, allTasksCompleted, chapterContentId,
+  return { top, next: Boolean(page?.next), videos, results, chapterMarker, emptyChapter, allTasksCompleted, chapterContentId, unsafeToAdvance,
     timeout: required.some(({ state }) => state?.code === 'timeout'),
     rejected: required.some(({ state }) => state?.code === 'error'),
     missingFrames, disconnected: missingFrames > 0, waitingForPlayer, taskPoints,
@@ -197,10 +226,10 @@ function pdfCommand(tabId, reader, enabled, options = {}) {
 async function startPdf(tabId, snapshot, resumePaused = false) {
   if (snapshot.taskPoints.some(item => item.progress?.running)) return true;
   const task = snapshot.taskPoints.find(item => !item.completed && item.reader &&
-    (!item.progress.state || (resumePaused && item.progress.state === 'paused')));
+    (!item.progress.state || item.progress.state === 'media-paused' || (resumePaused && item.progress.state === 'paused')));
   if (!task) return false;
   const result = await pdfCommand(tabId, task.reader, true, { continuous: true, resumePaused });
-  if (!result?.ok) return false;
+  if (!result?.ok || !result.running) return false;
   if (!(await settings(tabId)).continuous) await pdfCommand(tabId, task.reader, false, { continuous: true });
   else automation.delete(tabId);
   return true;
@@ -222,6 +251,7 @@ function stopReason(snapshot, source, skipQuiz = false) {
 
 function canSkipQuiz(snapshot, config) {
   return config.continuous && config.autoNext && config.skipQuiz && snapshot.quizTasks.length > 0 &&
+    !snapshot.unsafeToAdvance &&
     !stopReason(snapshot, null, true) && !snapshot.loading && !snapshot.waitingForPlayer &&
     !snapshot.pendingNonQuizTask && !snapshot.taskPoints.some(item => !item.completed || item.progress?.running) &&
     !nextMedia(snapshot.videos);
@@ -245,11 +275,21 @@ async function skipCurrentQuiz(tabId, before, config) {
   await follow(tabId, before, true, null);
 }
 
-async function startMedia(tabId, video, config, confirmProgress = false) {
+async function startMedia(tabId, video, config, confirmProgress = false, automatic = 'continuous') {
+  const operationId = automatic ? crypto.randomUUID() : undefined;
+  if (operationId) automaticPlays.set(operationId, { tabId, feature: automatic, video });
+  try {
+  const live = await inspect(tabId);
+  if (!live?.videos.some(item => videoKey(item) === videoKey(video) && (!automatic || !item.completed)) ||
+    (automatic && (!(await settings(tabId))[automatic] || !automaticPlays.has(operationId)))) return { ok: false, reason: 'missing' };
   const play = video.paused || confirmProgress;
   const result = video.error ? { reason: 'playFailed' } :
     await exchange(tabId, video.frame, { type: play ? 'play' : 'rate', id: video.id, source: video.source,
-      rate: config.rate, mute: config.mute });
+      rate: config.rate, mute: config.mute, operationId });
+  if (operationId && ['timeout', 'no-frame'].includes(result?.code)) {
+    void send(tabId, video.frame, {type: 'cancelPlay', id: video.id, operationId});
+  }
+  if (operationId && !automaticPlays.has(operationId)) return { ok: false, reason: 'canceled' };
   if (video.error || (play && !result?.ok)) {
     const reason = result?.code || result?.reason || 'missing';
     recordError(tabId, 'play', reason);
@@ -260,9 +300,12 @@ async function startMedia(tabId, video, config, confirmProgress = false) {
   if (!play && !result?.ok) {
     return { ok: false, reason: result?.code || 'rate', message: frameMessage(result?.code) || '媒体正在播放，但播放器未采用所选倍速。' };
   }
+  await Promise.all(live.taskPoints.filter(item => item.progress?.running).map(item =>
+    pdfCommand(tabId, item.reader, false, { suspendedByMedia: true })));
   automation.delete(tabId);
   for (let i = errors.length - 1; i >= 0; i--) if (errors[i].tabId === tabId && errors[i].type === 'play') errors.splice(i, 1);
   return { ok: true };
+  } finally { if (operationId) automaticPlays.delete(operationId); }
 }
 
 function playbackMessage(reason) {
@@ -275,9 +318,24 @@ function playbackMessage(reason) {
   }[reason];
 }
 
-async function advance(tabId, snapshot) {
-  const { ok, code } = await exchange(tabId, snapshot.top, { type: 'advance', url: snapshot.top.url,
-    marker: snapshot.results[0]?.state?.chapterMarker || '' }) || {};
+async function advance(tabId, snapshot, guard) {
+  if (guard) {
+    const fresh = await inspect(tabId);
+    const config = await settings(tabId);
+    if (!fresh || fresh.top.documentId !== snapshot.top.documentId || fresh.top.url !== snapshot.top.url ||
+      fresh.chapterMarker !== snapshot.chapterMarker || fresh.chapterContentId !== snapshot.chapterContentId ||
+      !guard(fresh, config)) return 'canceled';
+    snapshot = fresh;
+  }
+  const operationId = guard ? crypto.randomUUID() : undefined;
+  if (operationId) automaticAdvances.set(operationId, { tabId, snapshot, guard, token: pendingChapter.get(tabId) });
+  let result;
+  try {
+    result = await exchange(tabId, snapshot.top, { type: 'advance', url: snapshot.top.url,
+      marker: snapshot.results[0]?.state?.chapterMarker || '', operationId });
+  } finally { if (operationId) automaticAdvances.delete(operationId); }
+  const { ok, code } = result || {};
+  if (code === 'canceled') return code;
   if (!ok) {
     automation.set(tabId, frameMessage(code) || noNext);
     recordError(tabId, 'advance', code || 'noNext');
@@ -330,7 +388,7 @@ async function follow(tabId, before, nextChapter, source, saved, pdfReader) {
           return;
         }
         if ((!source || snapshot.quizTasks.length) && canSkipQuiz(snapshot, config)) break;
-        if ((source || task.pdfReader) && !snapshot.pendingTask && !snapshot.loading && !snapshot.waitingForPlayer &&
+        if ((source || task.pdfReader) && !snapshot.unsafeToAdvance && !snapshot.pendingTask && !snapshot.loading && !snapshot.waitingForPlayer &&
           !snapshot.taskPoints.some(item => !item.completed)) break;
         await new Promise(resolve => setTimeout(resolve, 500));
         snapshot = await inspect(tabId);
@@ -348,7 +406,10 @@ async function follow(tabId, before, nextChapter, source, saved, pdfReader) {
       await phase(skippingQuiz ? '正在跳过答题，等待下一节加载。' : '正在切章，等待下一节媒体。');
       const config = await settings(tabId);
       if (canceled(config) || (skippingQuiz && !config.skipQuiz)) return;
-      const result = await advance(tabId, snapshot);
+      const result = await advance(tabId, snapshot, (fresh, options) => !canceled(options) &&
+        (skippingQuiz ? canSkipQuiz(fresh, options) : !fresh.unsafeToAdvance && !fresh.pendingTask &&
+          !fresh.loading && !fresh.waitingForPlayer && !nextMedia(fresh.videos) &&
+          !fresh.taskPoints.some(item => !item.completed) && !stopReason(fresh, source)));
       if (result !== 'advanced' && result !== 'timeout') return;
     } else {
       await phase(saved?.reason || '正在等待课程媒体加载。');
@@ -362,7 +423,7 @@ async function follow(tabId, before, nextChapter, source, saved, pdfReader) {
       if (canceled(config)) return;
       const after = await inspect(tabId);
       if (pendingChapter.get(tabId) !== token) return;
-      const emptyEligible = (after?.emptyChapter || after?.allTasksCompleted) && config.autoNext && (!task.dispatchedAt ||
+      const emptyEligible = after && !after.unsafeToAdvance && (after.emptyChapter || after.allTasksCompleted) && config.autoNext && (!task.dispatchedAt ||
         chapterChanged(after, task) || (task.chapterContentId && task.chapterContentId !== after.chapterContentId));
       const identity = emptyEligible ? JSON.stringify([after.chapterMarker, after.chapterContentId, after.top.url]) : null;
       if (identity !== emptyIdentity) {
@@ -402,7 +463,8 @@ async function follow(tabId, before, nextChapter, source, saved, pdfReader) {
             after.allTasksCompleted ? '本节任务点已完成，正在打开下一节。' : '本节无任务点，正在打开下一节。');
           const updated = await settings(tabId);
           if (canceled(updated) || !updated.autoNext || (newQuiz && !updated.skipQuiz)) return;
-          const result = await advance(tabId, after);
+          const result = await advance(tabId, after, (fresh, options) => !canceled(options) &&
+            (newQuiz ? canSkipQuiz(fresh, options) : !fresh.unsafeToAdvance && (fresh.emptyChapter || fresh.allTasksCompleted)));
           if (result !== 'advanced' && result !== 'timeout') return;
           continue;
         }
@@ -493,7 +555,7 @@ async function resumePlayback(tabId, sender, ids) {
     item.frame.documentId === sender.documentId && ids.includes(item.id) && item.paused && !item.ended && !item.completed &&
     manualPauses.get(tabId) !== videoKey(item)
   );
-  if (video) await startMedia(tabId, video, config);
+  if (video) await startMedia(tabId, video, config, false, 'resume');
 }
 
 const advancing = '上一次切章还在进行，请稍候。';
@@ -539,6 +601,13 @@ async function manualAdvance(tabId) {
 }
 
 async function popupAction(tabId, message) {
+  if (message.enabled === false && ['continuous', 'autoNext', 'skipQuiz'].includes(message.type)) {
+    for (const [id, operation] of automaticAdvances) if (operation.tabId === tabId) automaticAdvances.delete(id);
+  }
+  if (['continuous', 'resume'].includes(message.type) && message.enabled === false) cancelAutomaticPlays(tabId, message.type);
+  if (message.type === 'pause' || message.type === 'play' || (message.type === 'autoNext' && message.enabled === false)) {
+    cancelAutomaticPlays(tabId);
+  }
   if (['advance', 'play', 'continuous', 'resume', 'pdfRead'].includes(message.type) &&
     message.enabled !== false && await recoveryBlocks(tabId)) {
     return { ok: false, message: '请在学习通官网完成登录或验证，再从课程总览点击「继续」。' };
@@ -603,8 +672,7 @@ async function popupAction(tabId, message) {
     };
   }
   if (['continuous', 'resume', 'autoNext', 'mute', 'skipQuiz'].includes(message.type)) {
-    const updated = { ...config, [message.type]: message.enabled === true };
-    await chrome.storage.session.set({ [settingsKey(tabId)]: updated });
+    const updated = await updateSettings(tabId, { [message.type]: message.enabled === true });
     if (message.type === 'mute') {
       await Promise.all(snapshot.videos.map(video => command(tabId, video, 'mute', updated)));
     }
@@ -614,7 +682,7 @@ async function popupAction(tabId, message) {
       pendingChapter.delete(tabId);
       automation.delete(tabId);
       await chrome.storage.session.remove(taskKey(tabId));
-      if (inFlight) await command(tabId, inFlight, 'cancelPlay');
+      if (inFlight) cancelAutomaticPlays(tabId, 'continuous');
       if (message.type === 'continuous') {
         await Promise.all(snapshot.taskPoints.filter(item => item.reader)
           .map(item => pdfCommand(tabId, item.reader, false, { continuous: true })));
@@ -642,7 +710,7 @@ async function popupAction(tabId, message) {
     return { ok: true };
   }
   if (message.type === 'rate' && [1, 1.25, 1.5, 1.75, 2].includes(message.rate)) {
-    await chrome.storage.session.set({ [settingsKey(tabId)]: { ...config, rate: message.rate } });
+    await updateSettings(tabId, { rate: message.rate });
     if (!active) return { ok: true };
     const result = await exchange(tabId, active.frame, { type: 'rate', id: active.id, rate: message.rate, mute: config.mute });
     return result?.ok ? result : { ok: false, message: '倍速偏好已保存。' +
@@ -667,7 +735,7 @@ async function popupAction(tabId, message) {
       const stop = stopReason(snapshot, video.frame, config.skipQuiz && config.continuous && config.autoNext);
       if (stop) return { ok: false, message: stop };
       manualPauses.delete(tabId);
-      return startMedia(tabId, video, config);
+      return startMedia(tabId, video, config, false, null);
     }
     manualPauses.set(tabId, videoKey(video));
     return await command(tabId, video, 'pause', config) || { ok: false, message: playbackMessage('missing') };
@@ -710,14 +778,9 @@ async function studyAction(tabId, type, message) {
   const resources = [...new Map(pages.flatMap(item => item?.resources || []).map(item => [item.url, item])).values()];
   if (type === 'studyRead') return { ok: true, resources, missingFrames: pages.filter(item => !item).length };
   if (!page) return { ok: false };
-  const url = new URL(top.url);
-  if (!/\/(?:mycourse\/studentstudy|course\/|knowledge\/|visitnodedetail)/i.test(url.pathname)) return { ok: false };
-  url.hash = '';
-  for (const name of [...url.searchParams.keys()]) {
-    if (!/^(?:courseid|clazzid|classid|chapterid|knowledgeid|jobid|cpi|ut|id)$/i.test(name)) url.searchParams.delete(name);
-  }
-  if (url.username || url.password) return { ok: false };
-  return changeBookmark({ title: (page.chapter || page.title || '学习通课程').slice(0, 180), url: url.href });
+  const url = safeChapter(top.url, true);
+  if (!url) return { ok: false };
+  return changeBookmark({ title: (page.chapter || page.title || '学习通课程').slice(0, 180), url });
 }
 
 async function checkForQuiz(tabId) {
@@ -826,6 +889,35 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     return true;
   }
   const id = sender.tab?.id;
+  if (id != null && message.type === 'automaticAdvanceAllowed') {
+    const operation = automaticAdvances.get(message.operationId);
+    const allow = async () => {
+      if (operation?.tabId !== id || operation.snapshot.top.documentId !== sender.documentId) return false;
+      const fresh = await inspect(id);
+      const config = await settings(id);
+      const before = operation.snapshot;
+      return Boolean(automaticAdvances.get(message.operationId) === operation &&
+        pendingChapter.get(id) === operation.token && fresh && fresh.top.documentId === before.top.documentId &&
+        fresh.top.url === before.top.url && fresh.chapterMarker === before.chapterMarker &&
+        fresh.chapterContentId === before.chapterContentId && operation.guard(fresh, config));
+    };
+    allow().then(ok => respond({ok}), () => respond({ok: false}));
+    return true;
+  }
+  if (id != null && message.type === 'automaticPlayAllowed') {
+    const operation = automaticPlays.get(message.operationId);
+    if (operation?.tabId !== id || operation.video.frame.documentId !== sender.documentId) {
+      respond({ ok: false });
+      return;
+    }
+    settings(id).then(config => respond({ ok: config[operation.feature] &&
+      automaticPlays.get(message.operationId) === operation }), () => respond({ ok: false }));
+    return true;
+  }
+  if (id != null && message.type === 'chapterReady' && sender.documentId) {
+    checkChapterReady(id, sender.documentId);
+    return;
+  }
   if (id != null && message.type === 'courseSession') {
     void serializeRecovery(() => captureCourse(id, sender.frameId === 0 ? sender.documentId : undefined)).catch(() => {});
     return;
@@ -859,12 +951,13 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
 });
 
 chrome.tabs.onRemoved.addListener(tabId => {
+  cancelAutomaticPlays(tabId);
   manualPauses.delete(tabId);
   accountByTab.delete(tabId);
   recoveryBlockedTabs.delete(tabId);
   pendingChapter.delete(tabId);
   automation.delete(tabId);
-  chrome.storage.session.remove([settingsKey(tabId), taskKey(tabId)]).catch(() => {});
+  chrome.storage.session.remove([settingsKey(tabId), taskKey(tabId), recoveryVisitKey(tabId)]).catch(() => {});
 });
 
 chrome.webNavigation.onHistoryStateUpdated.addListener(details => {
@@ -879,16 +972,14 @@ chrome.webNavigation.onDOMContentLoaded.addListener(details => {
   }
 });
 
-chrome.webNavigation.onCompleted.addListener(details => {
-  if (!siteUrl.test(details.url) || !coursePath.test(new URL(details.url).pathname) ||
-    tabQueue.has(details.tabId) || pendingChapter.has(details.tabId)) return;
-  const tabId = details.tabId;
+function checkChapterReady(tabId, documentId) {
+  if (tabQueue.has(tabId) || pendingChapter.has(tabId)) return;
   void enqueue(tabId, async () => {
     const config = await settings(tabId);
     if (!config.continuous || !config.autoNext || await recoveryBlocks(tabId)) return;
     const snapshot = await inspect(tabId);
     if (!(snapshot?.emptyChapter || snapshot?.allTasksCompleted) ||
-      !snapshot.results.some(({ frame }) => frame.documentId === details.documentId)) return;
+      !snapshot.results.some(({ frame }) => frame.documentId === documentId)) return;
     const key = taskKey(tabId);
     const task = (await chrome.storage.session.get(key))[key];
     if (task?.phase === 'manual') {
@@ -897,4 +988,9 @@ chrome.webNavigation.onCompleted.addListener(details => {
     } else if (task) return;
     await follow(tabId, snapshot, false);
   }).catch(() => {});
+}
+chrome.webNavigation.onCompleted.addListener(details => {
+  if (siteUrl.test(details.url) && coursePath.test(new URL(details.url).pathname)) {
+    checkChapterReady(details.tabId, details.documentId);
+  }
 });

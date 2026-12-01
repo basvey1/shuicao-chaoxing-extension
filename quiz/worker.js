@@ -4,31 +4,8 @@ importScripts(...['00-namespace', 'normalize', 'bank', 'matcher', 'solver']
 const bankKey = 'quizBank';
 let bankIndex;
 let bankWrites = Promise.resolve();
-const imports = new Map();
-const hasBankAnswer = value => Array.isArray(value) ? value.some(item => item != null && String(item) !== '') :
-  typeof value === 'string' && /[^\s,，、;；\/|]/.test(value);
-
-async function quizAction(tabId, message) {
-  if (message.type === 'bankImport') {
-    if (message.importId) {
-      const pending = imports.get(message.importId);
-      if (!pending || pending.until < Date.now()) return { ok: false, reason: 'stale' };
-      imports.delete(message.importId);
-      const write = bankWrites.then(async () => {
-        try { await chrome.storage.local.set({ [bankKey]: pending.entries }); }
-        catch (error) { return { ok: false, reason: /quota/i.test(error.message) ? 'quota' : 'storage' }; }
-        bankIndex = pending.index;
-        return { ok: true, count: pending.entries.length };
-      });
-      bankWrites = write.catch(() => {});
-      return write;
-    }
-    const input = Array.isArray(message.bank) ? message.bank : message.bank?.entries;
-    if (!Array.isArray(input) || !input.length) return { ok: false, reason: 'format' };
-    const index = CXCore.buildIndex(input.filter(entry => entry &&
-      (hasBankAnswer(entry.choice) || hasBankAnswer(entry.blanks) || (typeof entry.text === 'string' && entry.text.trim()))));
-    const entries = index.entries.filter(entry => {
-      if (entry.type === 'fill') return entry.blanks?.length > 0 && entry.blanks.length <= 26;
+const validBankEntry = entry => {
+      if (entry.type === 'fill') return entry.blanks?.length > 0 && entry.blanks.length <= 26 && entry.blanks.every(value => value.trim());
       if (entry.type === 'short') return Boolean(entry.text?.trim());
       if (entry.type === 'judge') return Boolean(CXCore.judgeValueOf(entry.choice?.[0] || entry.text) ||
         /^(?:A|B)$/i.test(entry.choice?.[0] || entry.text || ''));
@@ -40,14 +17,67 @@ async function quizAction(tabId, message) {
           (!entry.options?.length || entry.options.filter(option => CXCore.normalizeOptionText(option.text) === value).length === 1));
       }
       return ['any', 'unknown'].includes(entry.type) && Boolean(entry.text?.trim());
+    };
+async function pendingImport(action, id, data) {
+  const db = await new Promise((resolve, reject) => {
+    const request = indexedDB.open('xxt-bank-imports', 1);
+    request.onupgradeneeded = () => request.result.createObjectStore('pending').createIndex('until', 'until');
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction('pending', 'readwrite');
+      const store = tx.objectStore('pending');
+      let result;
+      tx.oncomplete = () => resolve(result);
+      tx.onabort = () => reject(tx.error);
+      if (action === 'put') {
+        store.put(data, id);
+        const expired = store.index('until').openKeyCursor(IDBKeyRange.upperBound(Date.now()));
+        expired.onsuccess = () => {
+          const cursor = expired.result;
+          if (cursor) { store.delete(cursor.primaryKey); cursor.continue(); }
+        };
+      } else if (action === 'delete') store.delete(id);
+      else store.get(id).onsuccess = event => { result = event.target.result; };
     });
-    if (!entries.length) return { ok: false, reason: 'format' };
-    for (const [key, value] of imports) if (value.until < Date.now()) imports.delete(key);
-    while (imports.size >= 4) imports.delete(imports.keys().next().value);
+  } finally { db.close(); }
+}
+
+async function quizAction(tabId, message) {
+  if (message.type === 'bankImport') {
+    if (message.importId) {
+      if (!/^[a-f0-9-]{36}$/i.test(message.importId)) return { ok: false, reason: "stale" };
+
+      const write = bankWrites.then(async () => {
+        const pending = await pendingImport('get', message.importId);
+        if (!pending || pending.until < Date.now()) return { ok: false, reason: 'stale' };
+        try { await chrome.storage.local.set({ [bankKey]: pending.entries }); }
+        catch (error) { return { ok: false, reason: /quota/i.test(error.message) ? 'quota' : 'storage' }; }
+        bankIndex = CXCore.buildIndex(pending.entries);
+        await pendingImport('delete', message.importId).catch(() => {});
+        return { ok: true, count: pending.entries.length };
+      });
+      bankWrites = write.catch(() => {});
+      return write;
+    }
+    const input = Array.isArray(message.bank) ? message.bank : message.bank?.entries;
+    if (!Array.isArray(input) || !input.length) return { ok: false, reason: 'format' };
+    const issues = [];
+    const entries = input.flatMap((raw, index) => {
+      const entry = CXCore.normalizeBankEntry(raw, index);
+      if (entry && validBankEntry(entry)) return [entry];
+      issues.push(raw?.importLine ? 'CSV 第 ' + raw.importLine + ' 行' : '第 ' + (index + 1) + ' 条');
+      return [];
+    });
+    if (!entries.length) return { ok: false, reason: 'format', issues: issues.slice(0, 15) };
     const importId = crypto.randomUUID();
-    imports.set(importId, { entries, index: CXCore.buildIndex(entries), until: Date.now() + 300000 });
-    return { ok: true, importId, count: entries.length, skipped: input.length - entries.length,
-      conflicts: buildPractice(entries, entries.length).filter(question => question.matches.length > 1).length };
+    try {
+      await pendingImport('put', importId, { entries, until: Date.now() + 300000 });
+    } catch (error) { return { ok: false, reason: error.name === 'QuotaExceededError' ? 'previewQuota' : 'previewStorage' }; }
+    return { ok: true, importId, count: entries.length, skipped: issues.length, issues: issues.slice(0, 15),
+      conflicts: buildPractice(entries, entries.length, false).filter(question => question.conflict).length };
   }
   if (!bankIndex) {
     const stored = await chrome.storage.local.get(bankKey);
@@ -68,7 +98,8 @@ async function quizAction(tabId, message) {
     frame, items: items.filter(({ answer }) => answer.status === 'ok' && answer.source === 'bank-exact')
   }));
   return {
-    ok: true, total: all.length, responded: groups.filter(group => group.responded).length,
+    ok: true, total: all.length, lossyEntries: index.entries.filter(entry => entry.lossyStem).length,
+    responded: groups.filter(group => group.responded).length,
     missingFrames: groups.filter(group => !group.responded).length,
     conflicts: all.filter(item => item.answer.status === 'conflict').map(({ question, answer }) => ({
       stem: question.rawStem || question.stem, sources: answer.sources

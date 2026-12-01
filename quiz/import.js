@@ -52,6 +52,8 @@ function parseCsv(text) {
       if (entry[key]) entry[key] = entry[key].split('|').map(value => value.trim());
     }
     if (entry.options) entry.options = entry.options.split('|').map(value => value.trim());
+    entry.importLine = number;
+    if (entry.casesensitive) entry.caseSensitive = entry.casesensitive;
     return entry;
   });
 }
@@ -68,15 +70,16 @@ async function importBankFile(file, request, feedback) {
   feedback('正在读取和预检题库…');
   const bank = await readBankFile(file);
   const preview = await request({ bank });
-  if (!preview?.ok) throw new Error('题库没有可导入的有效条目。');
+  const issues = preview?.issues?.length ? '。请核对 ' + preview.issues.join('、') : '';
+  if (!preview?.ok) throw new Error(preview?.reason === 'previewQuota' ? '预检空间不足，请缩小文件' : preview?.reason === 'previewStorage' ? '无法保存导入预检，请重试' : '题库没有可导入的有效条目' + issues);
   const summary = `有效 ${preview.count} 条，跳过 ${preview.skipped} 条，冲突 ${preview.conflicts} 组`;
-  if (!confirm(summary + '。确认替换现有题库？已开始的练习保留快照。')) {
+  if (!confirm(summary + issues + '。确认替换现有题库？已开始的练习保留快照。')) {
     feedback('已取消导入，原题库仍可使用。');
     return;
   }
   const result = await request({ importId: preview.importId });
   if (!result?.ok) throw new Error(result?.reason === 'quota' ? '题库超过存储配额，请缩小文件后重试。' :
-    '题库未替换，请重新选择文件。');
+    result?.reason === 'stale' ? '预检已过期，请重新选择文件。' : '题库写入失败，原题库仍可使用。');
   feedback('已替换题库。' + summary + '。');
   return result;
 }

@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "entries": [
+    { "type": "fill", "stem": "一个字节包含多少位？", "blanks": ["8"], "source": "示例题库" }
+  ]
+}

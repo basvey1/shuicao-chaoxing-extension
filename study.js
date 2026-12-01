@@ -140,7 +140,13 @@
       return;
     }
     const report = { version: chrome.runtime.getManifest().version, time: new Date().toISOString(),
-      detection: result.detection, count: result.count, endedCount: result.endedCount,
+      detection: result.detection,
+      settings: result.config && { rate: result.config.rate, continuous: result.config.continuous,
+        autoNext: result.config.autoNext, resume: result.config.resume, mute: result.config.mute },
+      media: result.video && { kind: result.video.kind, time: result.video.time, duration: result.video.duration,
+        rate: result.video.rate, paused: result.video.paused, buffering: result.video.buffering,
+        ended: result.video.ended, error: result.video.error },
+      count: result.count, endedCount: result.endedCount,
       frames: result.frames?.map(({ frameId, ok, ready, next }) => ({ frameId, ok, ready, next })),
       errors: result.errors?.map(({ time, type, reason }) => ({ time, type, reason })),
       pdf: result.taskPoints?.map(({ completed, reader, progress }) => ({

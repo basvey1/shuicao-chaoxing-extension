@@ -80,6 +80,15 @@ async function configureAssist() {
   return { ...chosen, origin, token };
 }
 
+function describeServiceConsent() {
+  const origin = serviceOrigin(assistNode('service').value.trim());
+  const endpoint = origin && origin + '/v1/model/suggest';
+  const confirmed = recipientInfo && recipientInfo.endpoint === endpoint && recipientInfo.ocr;
+  const node = assistNode('consent');
+  if (node) node.textContent = '练习服务：' + (origin || '未配置') + '。OCR 上游：' +
+    (confirmed || '未确认') + '。云题库发送题干与选项；远程 OCR 发送题图。';
+}
+
 async function remoteCall(path, payload, signal) {
   const settings = assistSettings;
   const { origin, token } = settings;
@@ -173,8 +182,8 @@ function validateSuggestion(question, result) {
     if (!question.options.length) return null;
     values = values.map(value => {
       if (question.type === 'judge') {
-        if (/^(?:true|对|正确|√)$/i.test(value.trim())) return '正确';
-        if (/^(?:false|错|错误|×)$/i.test(value.trim())) return '错误';
+        if (/^(?:a|1|true|对|正确|√)$/i.test(value.trim())) return '正确';
+        if (/^(?:b|0|false|错|错误|×)$/i.test(value.trim())) return '错误';
       }
       const exact = question.options.filter(option => option.trim() === value.trim());
       if (exact.length === 1) return exact[0];
@@ -249,25 +258,16 @@ async function assistQuestion() {
         return assistStatus(warning || '识别置信度不足，已跳过。');
       }
       stem = output.text.slice(0, 8000);
-      if (!question.options.length && ['single', 'multiple'].includes(question.type)) {
-        const extracted = extractImagePrompt(stem);
-        if (extracted.options.length) {
-          const { attempt: updated, stale } = await practice('recognizedOptions', {
-            index: target, revision: draft.revision, options: extracted.options, stem: extracted.stem
-          });
-          if (!current() || stale) return;
-          adopt(updated);
-          render();
-          stem = extracted.stem;
-        }
-      }
-      if (!attempt.questions[target].recognizedStem) {
-        const { attempt: updated, stale } = await practice('recognizedOptions', {
-          index: target, revision: draft.revision, stem
-        });
-        if (!current() || stale || updated.result) return;
-        adopt(updated);
-      }
+      const extracted = !question.options.length && ['single', 'multiple'].includes(question.type)
+        ? extractImagePrompt(stem) : {stem, options: []};
+      const { attempt: updated, stale } = await practice('recognizedOptions', {
+        index: target, revision, options: extracted.options, stem: extracted.stem
+      });
+      if (!current() || stale || updated?.result) return;
+      adopt(updated);
+      revision = updated.drafts[target].revision;
+      stem = extracted.stem;
+      render();
       assistNode('stem').textContent = stem;
       refreshModelQuestion();
     }
@@ -284,10 +284,16 @@ async function assistQuestion() {
       }
       stem = lines.join('\n').trim();
     }
-    const payload = { type: question.type, stem: CXCore.normalizeQuestion(stem), options: options.map(CXCore.normalizeOptionText) };
+    const payload = { type: question.type, stem: CXCore.normalizeQuestion(stem), options: options.map(CXCore.normalizeOptionText), blanks: question.blanks };
     if (!payload.stem) return assistStatus('无法归一化题干，已跳过。');
-    let matches = !question.stem ? (await practice('lookup', { query: payload })).matches :
-      question.matches.map(match => ({ ...match, type: question.type }));
+    const local = !question.stem ? await practice('lookup', { query: payload }) :
+      { conflict: question.conflict, matches: question.matches.map(match => ({ ...match, type: question.type })) };
+    if (!current()) return;
+    if (local.conflict) {
+      if (!question.stem) await practice('lookupConflict', { index: target, revision });
+      return assistStatus('本地题库的候选答案冲突，已跳过填答。');
+    }
+    let matches = local.matches;
     let verifiedReference = matches.length === 1;
     if (!current()) return;
     if (!matches.length && assistSettings.mock) {
@@ -301,6 +307,7 @@ async function assistQuestion() {
           !match || match.type !== question.type || typeof match.source !== 'string' ||
           typeof match.version !== 'string' || !Array.isArray(match.values))) throw new Error('云题库返回格式无效。');
         matches = result.matches;
+        if (result.unverifiedLegacy > 0) warning = "云题库有旧记录缺少原始题干，需重新导入后才能精确匹配。";
       }
       catch (error) {
         warning = navigator.onLine ? error.message : '当前离线，继续使用本地题库。';
@@ -318,10 +325,10 @@ async function assistQuestion() {
     const answer = validateSuggestion(rendered, matches[0]);
     if (!answer) return assistStatus(warning || (matches.length ? '答案结构或选项无法核对，已跳过。' : '未找到可用答案。'));
     const source = [answer.source, answer.version].filter(Boolean).join(' · ').slice(0, 200);
-    await save(answer.values, source, version, { source, verified: verifiedReference }, signal);
-    revision = draft.revision + 1;
+    if (!await save(answer.values, source, version, { source, verified: verifiedReference }, signal, {revision})) return;
+    revision++;
     if (!current() || attempt.drafts[target].source !== source) return;
-    assistUndo = { index: target, version, values: draft.values, source: draft.source, reference: draft.reference };
+    assistUndo = { attemptId, revision, index: target, version, values: draft.values, source: draft.source, reference: draft.reference };
     render();
     if (!attempt.questions[target].stem) assistNode('stem').textContent = stem;
     assistNode('assist-undo').disabled = false;
@@ -358,9 +365,7 @@ assistNode('assist-start').onclick = async () => {
   }
 };
 function describeConsent() {
-  const origin = serviceOrigin(assistNode('service').value);
-  const provider = assistNode('provider').value.trim();
-  assistNode('consent').textContent = `服务接收方：${origin || '尚未配置'}。模型或 OCR 接收方：${provider || '尚未填写'}。查询会发送题型、归一化题干和选项。开启远程识别还会发送题目图片。`;
+  describeServiceConsent();
   assistNode('authorize').checked = false;
 }
 assistNode('service').addEventListener('input', describeConsent);
@@ -400,9 +405,9 @@ window.addEventListener('offline', () => {
   if (assistSettings && attempt && !attempt.result) assistStatus('当前离线，可继续使用本地题库与 OCR。');
 });
 assistNode('assist-undo').onclick = async () => {
-  if (!assistUndo || assistUndo.index !== index || assistUndo.version !== inputVersion) return;
+  if (!assistUndo || assistUndo.attemptId !== attempt?.attemptId || assistUndo.index !== index || assistUndo.version !== inputVersion) return;
   assistJob?.abort();
-  await save(assistUndo.values, assistUndo.source, ++inputVersion, assistUndo.reference || {});
+  if (!await save(assistUndo.values, assistUndo.source, ++inputVersion, assistUndo.reference || {}, undefined, assistUndo)) return;
   assistUndo = undefined;
   assistNode('assist-undo').disabled = true;
   render();

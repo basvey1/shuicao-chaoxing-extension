@@ -5,23 +5,34 @@ const status = node('status');
 const labels = { pending: '待完成', done: '已完成', unknown: '未知' };
 let generation = 0;
 let busy = false;
+let recordId;
 let loading = true;
 
 async function overview(action, extra = {}) {
-  const result = await chrome.runtime.sendMessage({ type: 'overview', action, tabId: Number(tabs.value), ...extra });
+  const result = await chrome.runtime.sendMessage({ type: 'overview', action, tabId: Number(tabs.value), recordId, ...extra });
   if (result?.error || !result) throw new Error(result?.error || '课程总览暂不可用。');
   return result;
 }
 
 async function run(action, extra) {
   if (busy || loading) return;
+  const prior = [node("next").disabled, node("restore").disabled];
   busy = true;
+  tabs.disabled = node('record').disabled = true;
+  node('next').disabled = node('restore').disabled = node('discard').disabled = true;
+  let success = false;
   try {
     await overview(action, extra);
-    status.textContent = action === 'restore' ? '已打开保存的章节。' : '已请求打开章节。';
+    success = true;
+    if (action === 'discard' || action === 'restore') recordId = undefined;
   } catch (error) {
     status.textContent = error.message;
-  } finally { busy = false; }
+  } finally {
+    if (success) await refresh();
+    else [node("next").disabled, node("restore").disabled] = prior;
+    tabs.disabled = node('record').disabled = node('discard').disabled = false;
+    busy = false;
+  }
 }
 
 function openItem(item) {
@@ -57,6 +68,10 @@ async function refresh() {
     const next = result.items.find(item => item.state === 'pending');
     node('next').disabled = !next || Boolean(result.login);
     node('next').onclick = next ? () => openItem(next) : null;
+    const record = node('record');
+    if (!result.records.some(item => item.id === recordId)) recordId = result.bookmark?.id;
+    record.replaceChildren(new Option('选择记录', ''), ...result.records.map(item => new Option(item.title + (item.waiting ? '（待恢复）' : ''), item.id)));
+    record.value = recordId ?? '';
     node('bookmark').textContent = result.bookmark?.title || '暂无保存记录';
     node('restore').disabled = !result.bookmark;
     node('restore').textContent = result.bookmark?.waiting ? '继续' : '恢复上次阅读';
@@ -81,11 +96,13 @@ async function refresh() {
   } finally { if (request === generation) loading = false; }
 }
 node('restore').onclick = () => run('restore');
-node('discard').onclick = async () => {
-  if (busy || loading || !confirm('丢弃该待恢复记录？')) return;
-  try { await overview('discard', { confirmed: true }); await refresh(); }
-  catch (error) { status.textContent = error.message; }
+node('discard').onclick = () => {
+  if (!busy && !loading && confirm('丢弃该待恢复记录？')) void run('discard', { confirmed: true });
 };
-node('refresh').onclick = refresh;
+node('record').onchange = event => {
+  recordId = event.target.value ? Number(event.target.value) : undefined;
+  void refresh();
+};
+node('refresh').onclick = () => { if (!busy) void refresh(); };
 tabs.onchange = refresh;
 void refresh();

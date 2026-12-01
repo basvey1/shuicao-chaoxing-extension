@@ -18,6 +18,48 @@
   let nextId = 0;
   const extensionMuted = new WeakSet();
   const playAttempts = new WeakMap();
+  const lastCaption = new WeakMap();
+
+  const observers = new Set();
+  const extensionId = chrome.runtime.id;
+  let contextDisposed = false;
+
+  function disposeContext() {
+    if (contextDisposed) return;
+    contextDisposed = true;
+    for (const observer of observers) observer.disconnect();
+    observers.clear();
+    stopPdf();
+  }
+
+  function contextIsActive() {
+    if (!contextDisposed) {
+      try {
+        if (chrome.runtime?.id === extensionId) return true;
+      } catch { /* The extension may have been reloaded. */ }
+      disposeContext();
+    }
+    return false;
+  }
+
+  async function sendRuntimeMessage(message) {
+    if (!contextIsActive()) return;
+    try {
+      return await chrome.runtime.sendMessage(message);
+    } catch (error) {
+      if (/extension context invalidated/i.test(error?.message)) disposeContext();
+      else contextIsActive();
+    }
+  }
+
+  function observePage(callback) {
+    const observer = new MutationObserver(records => {
+      if (contextIsActive()) callback(records);
+    });
+    observers.add(observer);
+    return observer;
+  }
+
 
   function videos() {
     const media = [...document.querySelectorAll('video, audio')];
@@ -35,22 +77,31 @@
     media.srcObject || media.querySelector('source[src]') || media.readyState > HTMLMediaElement.HAVE_NOTHING);
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-  async function playMedia(media) {
-    const attempt = {};
+  async function playMedia(media, operationId) {
+    const attempt = { operationId, started: false };
     playAttempts.set(media, attempt);
     const canceled = () => playAttempts.get(media) !== attempt;
+    const allowed = async () => !operationId || Boolean((await sendRuntimeMessage({
+      type: 'automaticPlayAllowed', operationId
+    }).catch(() => null))?.ok);
+    if (!await allowed() || canceled()) return { ok: false, reason: 'canceled' };
     if (media.ended || !media.isConnected) return { ok: false, reason: 'missing' };
     const initialTime = media.currentTime;
     const deadline = performance.now() + 6500;
     if (!hasSource(media)) {
       const button = media.closest('.video-js')?.querySelector('.vjs-big-play-button');
-      if (button && visible(button) && !button.matches(':disabled, [aria-disabled="true"]')) button.click();
+      if (button && visible(button) && !button.matches(':disabled, [aria-disabled="true"]') &&
+        await allowed() && !canceled() && media.isConnected) {
+        attempt.started = media.paused;
+        button.click();
+      }
       while (!hasSource(media) && media.isConnected && !canceled() && performance.now() < deadline) await delay(100);
       if (!hasSource(media)) return { ok: false, reason: 'loading' };
     }
-    if (!media.isConnected || canceled()) return { ok: false, reason: 'missing' };
+    if (!media.isConnected || canceled() || !await allowed() || canceled()) return { ok: false, reason: 'missing' };
     let failure;
     if (media.paused) {
+      attempt.started = true;
       media.play().catch(error => { failure = error.name === 'NotAllowedError' ? 'gesture' :
         error.name === 'AbortError' ? 'buffering' : 'playFailed'; });
     }
@@ -78,9 +129,9 @@
       if (signature === lastSession) return;
       lastSession = signature;
       if (window !== window.top && !hasVisible('#verifyCodeWin, #workpop')) return;
-      chrome.runtime.sendMessage({ type: 'courseSession' }).catch(() => {});
+      sendRuntimeMessage({ type: 'courseSession' }).catch(() => {});
     };
-    new MutationObserver(records => {
+    observePage(records => {
       if (records.some(record => record.type === 'childList' || record.target.matches(
         'li[id^="dct"], .ncells *, #verifyCodeWin, #workpop, [data-user-id], [data-uid]'
       ))) timer ??= setTimeout(reportSession, 400);
@@ -164,10 +215,12 @@
     });
   }
 
-  function unaccountedTask(embeds) {
+  function unaccountedTask(embeds, quizEmbeds) {
     const known = new Set(embeds.filter(task => task.completed).map(task => window.frames[task.position]));
     return [...document.querySelectorAll('.ans-attach-ct, iframe[jobid], iframe[data-jobid]')].some(node => {
       if (!visible(node) || node.closest('.ans-job-finished')) return false;
+      if (quizEmbeds.has(node.closest('.ans-attach-ct') || node.parentElement) &&
+        node.querySelectorAll('iframe').length <= 1) return false;
       const frames = node.matches('iframe') ? [node] : [...node.querySelectorAll('iframe')];
       return !frames.length || frames.some(frame => !known.has(frame.contentWindow));
     });
@@ -193,10 +246,10 @@
           completedFrames.add(frame);
         }
       }
-      if (positions.length) chrome.runtime.sendMessage({ type: 'pdfTaskConfirmed', positions }).catch(() => {});
+      if (positions.length) sendRuntimeMessage({ type: 'pdfTaskConfirmed', positions }).catch(() => {});
     };
     reportCompletion();
-    new MutationObserver(records => {
+    observePage(records => {
       if (records.some(record => record.type === 'childList' ||
         record.target.matches('.ans-attach-ct, .ans-attach-ct *, .ans-job-finished, iframe'))) {
         timer ??= setTimeout(reportCompletion, 300);
@@ -232,7 +285,7 @@
     const { scroller, max, page, total } = view;
     const percent = max > 2 ? Math.round(100 * Math.min(1, scroller.scrollTop / max)) : null;
     return { page, total, percent, running: Boolean(pdfTimer), mode: pdfMode, state: pdfState,
-      message: pdfTimer && document.hidden ? '标签页在后台，阅读已挂起。' : pdfMessage };
+      message: pdfMessage };
   }
 
   function stopPdf(message = '', state = '') {
@@ -244,7 +297,7 @@
   }
 
   function advancePdf() {
-    if (document.hidden) return;
+    if (!contextIsActive()) return;
     const view = pdfViewer(true);
     if (!view) return stopPdf('阅读器已关闭或尚未加载。', 'error');
     const { scroller, max, page, total, next, rendered } = view;
@@ -267,29 +320,21 @@
       if (total && page && page < total) return stopPdf('无法自动翻到下一页，请手动翻页后重试。', 'error');
       if (!total || !page) stopPdf('已到滚动区域底部，等待学习通确认任务。', 'unknown-end');
       else stopPdf('已到文档末尾。', 'ended');
-      chrome.runtime.sendMessage({ type: 'pdfEnded' }).catch(() => {});
+      sendRuntimeMessage({ type: 'pdfEnded' }).catch(() => {});
       return;
     }
     pdfTurn = { page, rendered, deadline: performance.now() + 5000 };
     next.click();
   }
 
-  let pdfHiddenAt, restorePdfMode;
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { pdfHiddenAt = performance.now(); return; }
-    if (pdfHiddenAt == null) return;
-    const elapsed = performance.now() - pdfHiddenAt;
-    if (pdfTurn) pdfTurn.deadline += elapsed;
-    if (pdfEnd != null) pdfEnd += elapsed;
-    pdfHiddenAt = undefined;
-  });
+  let restorePdfMode;
   window.addEventListener('pagehide', event => {
     restorePdfMode = event.persisted && pdfTimer ? pdfMode : '';
     stopPdf();
   });
   window.addEventListener('pageshow', event => {
-    if (!event.persisted || !restorePdfMode) return;
-    if (restorePdfMode === 'continuous') chrome.runtime.sendMessage({ type: 'pdfDetected' }).catch(() => {});
+    if (!event.persisted || !restorePdfMode || !contextIsActive()) return;
+    if (restorePdfMode === 'continuous') sendRuntimeMessage({ type: 'pdfDetected' }).catch(() => {});
     else if (pdfViewer(true)) { pdfMode = 'manual'; pdfTimer = setInterval(advancePdf, 250); }
     restorePdfMode = '';
   });
@@ -307,6 +352,8 @@
     return {
       pendingTask: icons.length > 0,
       pendingNonQuizTask: icons.some(icon => !quizTasks.has(icon.closest('.ans-attach-ct') || icon.parentElement)),
+      quizEmbeds: quizTasks,
+      quizFrames: work.map(frame => ({ position: Array.from(window.frames).indexOf(frame.contentWindow), url: frame.src })),
       quizTask: quizPath.test(location.pathname) || work.length > 0 || (!playerKind && hasVisible(quizSelector))
     };
   }
@@ -329,6 +376,24 @@
       return true;
     });
     return hasTasks ? null : { cards };
+  }
+
+  if (chapterPath.test(location.pathname)) {
+    let lastReady;
+    let timer;
+    const report = () => {
+      timer = undefined;
+      const ready = chapterContent();
+      const marker = document.querySelector('li[id^="dct"].active, .ncells .currents')?.id || '';
+      const key = ready && JSON.stringify([location.href, marker, ready.cards]);
+      if (key && key !== lastReady) sendRuntimeMessage({ type: 'chapterReady' }).catch(() => {});
+      lastReady = key;
+    };
+    observePage(() => { timer ??= setTimeout(report, 350); })
+      .observe(document.body, { subtree: true, childList: true, attributes: true,
+        attributeFilter: ['class', 'src', 'hidden', 'aria-busy'] });
+    window.addEventListener('load', report, { once: true });
+    report();
   }
 
   function captions(video) {
@@ -380,23 +445,27 @@
   }
 
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
-    if (sender.id !== chrome.runtime.id) return;
+    if (!contextIsActive() || sender.id !== extensionId) return;
 
     if (message.type === 'pdfRead') {
       if (!message.enabled) {
-        if (!message.continuous || pdfMode === 'continuous') {
+        if (message.suspendedByMedia) {
+          if (pdfTimer) stopPdf('视频已接管播放，PDF 阅读已挂起。', 'media-paused');
+        } else if (!message.continuous || pdfMode === 'continuous') {
           stopPdf(message.continuous ? '' : '已暂停自动阅读。', message.continuous ? '' : 'paused');
         }
       } else if (!pdfViewer(message.pdfScope)) {
         respond({ ok: false, message: '无法操作此 PDF 阅读器，请打开 PDF 后查看。' });
         return;
-      } else if (!pdfTimer && (!message.continuous || !pdfState || (message.resumePaused && pdfState === 'paused'))) {
+      } else if (!pdfTimer && (!message.continuous || !pdfState || pdfState === 'media-paused' || (message.resumePaused && pdfState === 'paused'))) {
         pdfMessage = '';
         pdfState = '';
         pdfMode = message.continuous ? 'continuous' : 'manual';
         pdfTimer = setInterval(advancePdf, 250);
       }
-      respond({ ok: true });
+      const running = Boolean(pdfTimer);
+      respond({ ok: message.enabled ? running : !running, running, state: pdfState,
+        message: message.enabled && !running ? pdfMessage || 'PDF 自动阅读未启动。' : undefined });
     } else if (message.type === 'captionRead') {
       const video = videos().find(item => id(item) === message.id);
       if (!video) { respond({ reason: 'disconnected' }); return; }
@@ -429,6 +498,7 @@
       });
     } else if (message.type === 'inspect') {
       const embeds = pdfPage ? [] : taskEmbeds();
+      const { quizEmbeds, ...tasks } = pendingTasks();
       respond({
         course: isChapter(),
         player: Boolean(playerKind),
@@ -438,13 +508,15 @@
         pdfProgress: pdfProgress(message.pdfScope),
         framePosition: window === window.top ? -1 : Array.from(window.parent.frames).indexOf(window),
         taskEmbeds: embeds,
+        quizReady: quizPath.test(location.pathname) && document.readyState === "complete" &&
+          hasVisible(quizSelector) && !hasVisible(".loading, .ans-loading, #loading, [aria-busy=true]"),
         chapterLoaded: document.readyState === 'complete' &&
           !hasVisible('#loading, #loadingDiv, .loading, .ans-loading, [aria-busy="true"]'),
-        unaccountedTask: unaccountedTask(embeds),
+        unaccountedTask: unaccountedTask(embeds, quizEmbeds),
         taskCompleted: Boolean(playerKind && hasVisible('.ans-job-finished, .ans-job-icon[aria-label="任务点已完成"]')),
         quiz: hasVisible('.ans-videoquiz') || (Boolean(playerKind) && hasVisible(quizSelector)),
         blocked: hasVisible('#verifyCodeWin, #workpop'),
-        ...pendingTasks(),
+        ...tasks,
         chapterContent: chapterContent(),
         chapterMarker: isChapter() ? document.querySelector('li[id^="dct"].active, .ncells .currents')?.id || '' : '',
         videos: videos().map(video => ({
@@ -466,11 +538,21 @@
         }))
       });
     } else if (message.type === 'advance') {
-      const marker = document.querySelector('li[id^="dct"].active, .ncells .currents')?.id || '';
-      const next = isChapter() && message.expiresAt >= Date.now() && message.url === location.href &&
-        marker === message.marker && nextChapter(message.documentId, true);
-      if (next) next.click();
-      respond({ ok: Boolean(next) });
+      const clickNext = () => {
+        const marker = document.querySelector('li[id^="dct"].active, .ncells .currents')?.id || '';
+        const blocked = message.operationId && hasVisible('#verifyCodeWin, #workpop, .ans-loading, [aria-busy=true]');
+        const next = !blocked && isChapter() && message.expiresAt >= Date.now() && message.url === location.href &&
+          marker === message.marker && nextChapter(message.documentId, true);
+        if (next) next.click();
+        respond({ ok: Boolean(next) });
+      };
+      if (message.operationId) {
+        sendRuntimeMessage({ type: 'automaticAdvanceAllowed', operationId: message.operationId })
+          .then(result => result?.ok ? clickNext() : respond({ ok: false, code: 'canceled' }),
+            () => respond({ ok: false, code: 'canceled' }));
+        return true;
+      }
+      clickNext();
     } else if (['play', 'pause', 'cancelPlay', 'rate', 'mute', 'muteNow', 'captions'].includes(message.type)) {
       const video = videos().find(video => id(video) === message.id && (message.type !== 'play' ||
         (message.expiresAt >= Date.now() && message.source === (video.currentSrc || video.src))));
@@ -488,9 +570,19 @@
       } else if (message.type === 'captions') {
         const tracks = captions(video);
         const active = tracks.some(track => track.mode === 'showing');
-        for (const [index, track] of tracks.entries()) track.mode = !active && index === 0 ? 'showing' : 'disabled';
+        if (active) lastCaption.set(video, tracks.find(track => track.mode === 'showing'));
+        const previous = lastCaption.get(video);
+        const chosen = tracks.includes(previous) ? previous : tracks.find(track => track.mode === 'hidden') || tracks[0];
+        for (const track of tracks) track.mode = !active && track === chosen ? 'showing' : 'disabled';
         respond({ ok: tracks.length > 0 });
-      } else if (message.type === 'pause' || message.type === 'cancelPlay') {
+      } else if (message.type === 'cancelPlay') {
+        const active = playAttempts.get(video);
+        if (message.operationId && active?.operationId === message.operationId) {
+          playAttempts.delete(video);
+          if (active.started) video.pause();
+        }
+        respond({ ok: true });
+      } else if (message.type === 'pause') {
         playAttempts.delete(video);
         if (message.type === 'pause') {
           playingBeforeHide = playingBeforeHide.filter(item => item.video !== video);
@@ -511,7 +603,7 @@
           respond({ ok: Math.abs(video.playbackRate - message.rate) < 0.01 });
           return;
         }
-        playMedia(video).then(respond, () => respond({ ok: false, reason: 'playFailed' }));
+        playMedia(video, message.operationId).then(respond, () => respond({ ok: false, reason: 'playFailed' }));
         return true;
       }
     }
@@ -528,7 +620,7 @@
       video.isConnected && video.paused && !video.ended && video.currentSrc === source
     ).map(({ video }) => id(video));
     playingBeforeHide = [];
-    if (paused.length) chrome.runtime.sendMessage({ type: 'resumePlayback', ids: paused }).catch(() => {});
+    if (paused.length) sendRuntimeMessage({ type: 'resumePlayback', ids: paused }).catch(() => {});
   }, true);
 
   document.addEventListener('pause', event => {
@@ -536,12 +628,20 @@
     if (!event.isTrusted || !document.hidden || retriedInBackground || video.ended ||
       !playingBeforeHide.some(item => item.video === video && item.source === video.currentSrc)) return;
     retriedInBackground = true;
-    chrome.runtime.sendMessage({ type: 'resumePlayback', ids: [id(video)] }).catch(() => {});
+    sendRuntimeMessage({ type: 'resumePlayback', ids: [id(video)] }).catch(() => {});
+  }, true);
+
+  for (const eventType of ['pointerdown', 'keydown', 'click']) document.addEventListener(eventType, event => {
+    if (!event.isTrusted || !(event.target instanceof Element)) return;
+    const player = event.target.closest('video, audio, .video-js');
+    if (!player) return;
+    const media = player.matches('video, audio') ? [player] : player.querySelectorAll('video, audio');
+    for (const item of media) if (playAttempts.get(item)?.operationId) playAttempts.delete(item);
   }, true);
 
   document.addEventListener('ended', event => {
     if (event.isTrusted && event.target instanceof HTMLMediaElement) {
-      chrome.runtime.sendMessage({ type: 'ended', id: id(event.target) }).catch(() => {});
+      sendRuntimeMessage({ type: 'ended', id: id(event.target) }).catch(() => {});
     }
   }, true);
 
@@ -554,7 +654,7 @@
       reportedMedia.set(video, source);
       return true;
     });
-    if (ready.length) chrome.runtime.sendMessage({ type: 'mediaDetected', ids: ready.map(id) }).catch(() => {});
+    if (ready.length) sendRuntimeMessage({ type: 'mediaDetected', ids: ready.map(id) }).catch(() => {});
   }
   if (playerKind || isChapter()) {
     document.addEventListener('loadedmetadata', reportMedia, true);
@@ -568,28 +668,30 @@
     const reportPdf = () => {
       timer = undefined;
       const ready = Boolean(pdfViewer(true));
-      if (ready && !reported) chrome.runtime.sendMessage({ type: 'pdfDetected' }).catch(() => {});
+      if (ready && !reported) sendRuntimeMessage({ type: 'pdfDetected' }).catch(() => {});
       reported = ready;
     };
-    new MutationObserver(() => { timer ??= setTimeout(reportPdf, 300); })
+    observePage(() => { timer ??= setTimeout(reportPdf, 300); })
       .observe(document.documentElement, { childList: true, subtree: true, attributes: true,
         attributeFilter: ['class', 'hidden', 'style'] });
     window.addEventListener('load', reportPdf, { once: true });
     reportPdf();
   }
 
-  if (!playerKind && !pdfPage && (isChapter() || /\/(?:knowledge\/cards|ananas\/modules\/work\/index\.html)$/i.test(location.pathname))) {
-    let reported = false;
+  if (!playerKind && !pdfPage && (chapterPath.test(location.pathname) || quizPath.test(location.pathname))) {
+    let reported = '';
     let timer;
     const reportQuiz = () => {
       timer = undefined;
       const detected = pendingTasks().quizTask;
-      if (detected && !reported) chrome.runtime.sendMessage({ type: 'quizDetected' }).catch(() => {});
-      reported = detected;
+      const state = detected ? String(document.readyState === 'complete' && hasVisible(quizSelector)) : '';
+      if (state && state !== reported) sendRuntimeMessage({ type: 'quizDetected' }).catch(() => {});
+      reported = state;
     };
-    new MutationObserver(() => { timer ??= setTimeout(reportQuiz, 300); })
+    observePage(() => { timer ??= setTimeout(reportQuiz, 300); })
       .observe(document.documentElement, { childList: true, subtree: true, attributes: true,
-        attributeFilter: ['src', 'class', 'hidden', 'style'] });
+        attributeFilter: ['src', 'class', 'hidden', 'style', 'aria-busy'] });
+    window.addEventListener('load', reportQuiz, { once: true });
     reportQuiz();
   }
 })();

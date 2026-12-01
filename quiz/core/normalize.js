@@ -6,18 +6,11 @@
   const NS = (global.CXCore = global.CXCore || {});
 
   // A9: 规范化规则集版本。参与缓存键与题库 key，规则一改即失效重建，避免全库静默失配。
-  const NORMALIZE_VERSION = "n1";
+  const NORMALIZE_VERSION = "n3";
 
-  const NUMBER_PREFIX = /^\s*\d+\s*[.、．)）]\s*/;
-  const LEADING_TYPE_TAG = /^\s*【[^】]*】\s*/;
-  // 题型标记: 全角/半角括号包裹的题型词（"（单选题）" "(多选题)"），NFKC 后只剩半角括号
-  const TYPE_MARK_WORD = /[（(]\s*(?:单选题|多选题|不定项选择题|判断题|填空题|简答题|问答题|论述题|名词解释|材料题|阅读理解|计算题|分析题|单选|多选|判断|填空|简答|问答)\s*[）)]/g;
-  // 题型标记出现在题干中/尾部时（"... 下列哪个正确【多选题】"）按内容含题型词才剥离，避免误伤普通方括号内容
-  const TYPE_TAG_WORD = /【\s*(?:单选题|多选题|不定项选择题|判断题|填空题|简答题|问答题|论述题|名词解释|材料题|阅读理解|计算题|分析题|单选|多选|判断|填空|简答|问答)[^】]*】/g;
-  // 分值尾巴: 契约 /（\d+(\.\d+)?分）/ 的全/半角兼容形式
-  const SCORE_PAREN = /[（(]\s*\d+(?:\.\d+)?\s*分\s*[）)]/g;
-  // 未闭合的分值尾巴（"以下哪项正确（2分" ）
-  const SCORE_TAIL = /[（(]\s*\d+(?:\.\d+)?\s*分\s*[）)]?\s*$/;
+  const NUMBER_PREFIX = /^\s*\d+\s*(?:[、)）]\s*|[.．]\s+)/;
+  const LEADING_TYPE_TAG = /^\s*(?:【\s*(?:单选题|多选题|判断题|填空题|简答题|问答题|不定项选择题)\s*】|\(\s*(?:单选题|多选题|判断题|填空题|简答题|问答题|不定项选择题)\s*\))\s*/;
+  const UI_SCORE = /(?:^|\s)\(\s*(?:本题|共)\s*\d+(?:\.\d+)?\s*分\s*\)\s*$/;
   // 只保留 Unicode 字母与数字: 标点/空白/符号一律丢弃（C2 要求标点差异不影响命中）
   const NON_ALNUM = /[^\p{L}\p{N}]+/gu;
 
@@ -29,7 +22,7 @@
   function removeHtml(s) {
     return s
       .replace(/<!--[\s\S]*?-->/g, " ")
-      .replace(/<[^>]*>/g, " ")
+      .replace(/<\/?(?:div|p|span|br|b|i|em|strong|sup|sub|font|img|a|ul|li)(?:\s[^<>]*)?\s*\/?>/gi, " ")
       .replace(/&nbsp;|&#160;/gi, " ")
       .replace(/&lt;/gi, "<")
       .replace(/&gt;/gi, ">")
@@ -41,17 +34,6 @@
 
   function keepAlnum(s) {
     return s.replace(NON_ALNUM, "");
-  }
-
-  // cxmooc GetTopic: 题干以题型标记开头时按第一个 "】" 之后截断。
-  // 仅当 "【" 之前没有实际正文时才截断，避免误伤题干内部的方括号内容。
-  function cutLeadingTypeTag(s) {
-    const lb = s.indexOf("【");
-    if (lb < 0) return s;
-    const rb = s.indexOf("】", lb + 1);
-    if (rb < 0) return s;
-    if (s.slice(0, lb).trim() !== "") return s;
-    return s.slice(rb + 1);
   }
 
   // 题号前缀可能与题型标记交替出现（"【单选题】1. xxx" / "1、【单选题】xxx"），循环剥离至稳定
@@ -72,14 +54,8 @@
     //  （&nbsp; 实体解码后）/ 全角空格 / 零宽字符显式折叠，不依赖 NFKC 的具体实现
     s = s.replace(/[\u00a0\u3000\u200b\u2007\u202f]/g, " ");
     if (typeof s.normalize === "function") s = s.normalize("NFKC");
-    s = cutLeadingTypeTag(s);
     s = stripLeadingMarkers(s);
-    s = s.replace(SCORE_PAREN, " ");
-    s = s.replace(SCORE_TAIL, " ");
-    s = s.replace(TYPE_MARK_WORD, " ");
-    s = s.replace(TYPE_TAG_WORD, " ");
-    s = keepAlnum(s);
-    return s.toLowerCase();
+    return s.replace(UI_SCORE, "").trim().replace(/\s+/g, " ");
   }
 
   // 选项文本归一: 保留字母与数字，去掉 "A." 这类选项字母前缀（题库答案常以 "A.内容" 形式存）
@@ -90,14 +66,12 @@
     s = s.replace(/[\u00a0\u3000\u200b]/g, " ");
     if (typeof s.normalize === "function") s = s.normalize("NFKC");
     s = s.replace(/^\s*[A-Ha-h]\s*[.、．)）:：]\s*/, "");
-    s = s.replace(SCORE_PAREN, " ");
-    s = keepAlnum(s);
-    return s.toLowerCase();
+    return s.trim().replace(/\s+/g, " ");
   }
 
   // 2-gram 集合（去重、保序）。入参先规范化，保证索引与查询用同一口径。
   function charBigrams(s) {
-    const text = normalizeQuestion(s);
+    const text = keepAlnum(normalizeQuestion(s)).toLowerCase();
     if (!text) return [];
     const chars = Array.from(text);
     if (chars.length === 1) return [chars[0]];
