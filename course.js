@@ -150,9 +150,41 @@
       if (!URL.canParse(frame.src) || !/\/ananas\/modules\/pdf\/index\.html$/i.test(new URL(frame.src).pathname)) return [];
       const task = frame.closest('.ans-attach-ct') || frame.parentElement;
       const position = Array.from(window.frames).indexOf(frame.contentWindow);
-      return [{ position, completed: Boolean(task?.querySelector('.ans-job-finished') ||
+      return [{ position, completed: Boolean(task?.querySelector('.ans-job-finished, .ans-job-icon[aria-label="任务点已完成"]') ||
         frame.closest('.ans-job-finished')) }];
     });
+  }
+
+  if (pdfPage || chapterPath.test(location.pathname)) {
+    let timer;
+    const completedFrames = new WeakSet();
+    let ownCompleted = pdfPage && hasVisible('.ans-job-finished');
+    const reportCompletion = () => {
+      timer = undefined;
+      const positions = [];
+      if (pdfPage) {
+        const completed = hasVisible('.ans-job-finished');
+        if (completed && !ownCompleted) positions.push(-1);
+        ownCompleted = completed;
+      } else {
+        const tasks = new Map(documentTasks().map(task => [task.position, task]));
+        for (const frame of document.querySelectorAll('iframe[src]')) {
+          const position = Array.from(window.frames).indexOf(frame.contentWindow);
+          if (!tasks.get(position)?.completed) { completedFrames.delete(frame); continue; }
+          if (!completedFrames.has(frame)) positions.push(position);
+          completedFrames.add(frame);
+        }
+      }
+      if (positions.length) chrome.runtime.sendMessage({ type: 'pdfTaskConfirmed', positions }).catch(() => {});
+    };
+    reportCompletion();
+    new MutationObserver(records => {
+      if (records.some(record => record.type === 'childList' ||
+        record.target.matches('.ans-attach-ct, .ans-attach-ct *, .ans-job-finished, iframe'))) {
+        timer ??= setTimeout(reportCompletion, 300);
+      }
+    }).observe(document.documentElement, { childList: true, subtree: true, attributes: true,
+      attributeFilter: ['class', 'aria-label', 'src'] });
   }
 
   function pdfViewer(scoped) {
@@ -208,15 +240,15 @@
     }
     if (scroller.scrollTop + 2 < max) {
       pdfEnd = undefined;
-      scroller.scrollBy({ top: 12, behavior: 'instant' });
+      scroller.scrollBy({ top: 80, behavior: 'instant' });
       return;
     }
     pdfEnd ??= performance.now();
     if (performance.now() - pdfEnd < 1200) return;
     if (!next) {
       if (total && page && page < total) return stopPdf('无法自动翻到下一页，请手动翻页后重试。', 'error');
-      if (!total || !page) return stopPdf('已到滚动区域底部，无法确认文档末页。', 'unknown-end');
-      stopPdf('已到文档末尾。', 'ended');
+      if (!total || !page) stopPdf('已到滚动区域底部，等待学习通确认任务。', 'unknown-end');
+      else stopPdf('已到文档末尾。', 'ended');
       chrome.runtime.sendMessage({ type: 'pdfEnded' }).catch(() => {});
       return;
     }

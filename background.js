@@ -131,6 +131,8 @@ async function inspect(tabId) {
     return {
       url: pdf?.links[0]?.url || frame.url,
       taskId: frame.documentId,
+      parentId: results.find(result => result.frame.frameId === frame.parentFrameId)?.frame.documentId,
+      position: pdf?.position,
       completed: pdf?.completed === true || task?.completed === true,
       reader: reader?.frame.documentId,
       progress: reader?.state.pdfProgress
@@ -285,7 +287,7 @@ async function follow(tabId, before, nextChapter, source, saved, pdfReader) {
         if (frameFailure(snapshot)) return fail(frameFailure(snapshot));
         if (snapshot?.top.url !== task.chapterUrl || snapshot?.top.documentId !== task.documentId ||
           (source && !snapshot.videos.some(video => old.has(videoKey(video)))) ||
-          (task.pdfReader && !snapshot.taskPoints.some(item => item.reader === task.pdfReader))) {
+          (task.pdfReader && !snapshot.taskPoints.some(item => item.taskId === task.pdfReader || item.reader === task.pdfReader))) {
           return automation.set(tabId, playbackMessage('missing'));
         }
         const reason = stopReason(snapshot, source, config.skipQuiz);
@@ -294,7 +296,11 @@ async function follow(tabId, before, nextChapter, source, saved, pdfReader) {
           automation.set(tabId, '课程仍显示未完成或有内容未加载，请核对当前章节。');
           return;
         }
-        if (current(snapshot.videos)?.ready) return;
+        const readyVideo = current(snapshot.videos);
+        if (readyVideo?.ready) {
+          if (task.pdfReader && manualPauses.get(tabId) !== videoKey(readyVideo)) await startMedia(tabId, readyVideo, config);
+          return;
+        }
         if ((!source || snapshot.quizTasks.length) && canSkipQuiz(snapshot, config)) break;
         if ((source || task.pdfReader) && !snapshot.pendingTask && !snapshot.loading && !snapshot.waitingForPlayer &&
           !snapshot.taskPoints.some(item => !item.completed)) break;
@@ -691,20 +697,64 @@ async function checkForQuiz(tabId) {
   if (snapshot) await skipCurrentQuiz(tabId, snapshot, config);
 }
 
-async function onPdfEvent(tabId, reader, ended) {
-  const config = await settings(tabId);
+async function onPdfEvent(tabId, documentId, type, positions = []) {
+  let config = await settings(tabId);
   if (!config.continuous) return;
-  const snapshot = await inspect(tabId);
-  const item = snapshot?.taskPoints.find(task => task.reader === reader);
-  if (!item || current(snapshot.videos) || snapshot.waitingForPlayer || snapshot.loading ||
-    stopReason(snapshot, null, config.skipQuiz && config.autoNext)) return;
+  let snapshot = await inspect(tabId);
+  const confirmed = type === 'pdfTaskConfirmed';
+  const item = snapshot?.taskPoints.find(task => confirmed ?
+    task.completed && (task.taskId === documentId || (task.parentId === documentId && positions.includes(task.position))) :
+    task.reader === documentId);
+  if (!item || snapshot.videos.some(video => !video.paused && !video.ended)) return;
+  const reason = stopReason(snapshot, null, config.skipQuiz && config.autoNext);
+  if (reason) return automation.set(tabId, reason);
   const key = taskKey(tabId);
   const task = (await chrome.storage.session.get(key))[key];
   if (task?.phase === 'manual' && Date.now() < task.deadlineAt && !chapterChanged(snapshot, task)) return;
-  if (await startPdf(tabId, snapshot)) return;
-  if (ended && item.progress?.state === 'ended' && config.autoNext && snapshot.next &&
-    !snapshot.taskPoints.some(task => !task.completed && task.progress?.state !== 'ended')) {
-    await follow(tabId, snapshot, true, null, undefined, reader);
+  if (type === 'pdfDetected') {
+    if (!current(snapshot.videos) && !snapshot.waitingForPlayer && !snapshot.loading) await startPdf(tabId, snapshot);
+    return;
+  }
+  if (!confirmed && !['ended', 'unknown-end'].includes(item.progress?.state)) return;
+  const before = snapshot;
+  const deadline = Date.now() + 20000;
+  const waiting = 'PDF 已停止滚动，等待学习通确认任务完成。';
+  try {
+    while (Date.now() < deadline) {
+      config = await settings(tabId);
+      if (!config.continuous || !snapshot || snapshot.top.documentId !== before.top.documentId ||
+        snapshot.top.url !== before.top.url || snapshot.chapterMarker !== before.chapterMarker) return;
+      const stop = stopReason(snapshot, null, config.skipQuiz && config.autoNext);
+      if (stop) return automation.set(tabId, stop);
+      if (snapshot.videos.some(video => !video.paused && !video.ended)) return;
+      const pdf = snapshot.taskPoints.find(task => task.taskId === item.taskId);
+      if (pdf?.completed && !snapshot.disconnected && !snapshot.timeout && !snapshot.rejected) {
+        if (pdf.progress?.running) await pdfCommand(tabId, pdf.reader, false);
+        const video = current(snapshot.videos);
+        if (video?.ready) {
+          if (manualPauses.get(tabId) !== videoKey(video)) await startMedia(tabId, video, config);
+          return;
+        }
+        if (!video && !snapshot.waitingForPlayer && !snapshot.loading) {
+          if (await startPdf(tabId, snapshot)) return;
+          if (snapshot.taskPoints.some(task => !task.completed)) {
+            return automation.set(tabId, '本节还有未完成的 PDF，请查看阅读状态。');
+          }
+          if (!config.autoNext || !snapshot.next) {
+            return automation.set(tabId, config.autoNext ? noNext : 'PDF 任务已完成，自动切章已关闭。');
+          }
+          await follow(tabId, snapshot, true, null, undefined, pdf.taskId);
+          return;
+        }
+      }
+      automation.set(tabId, pdf?.completed ? 'PDF 任务已完成，正在等待视频加载。' : waiting);
+      await new Promise(resolve => setTimeout(resolve, 500));
+      snapshot = await inspect(tabId);
+    }
+    automation.set(tabId, snapshot?.taskPoints.find(task => task.taskId === item.taskId)?.completed ?
+      'PDF 已完成，但后续视频未就绪。' : '学习通还未确认 PDF 任务完成，请查看课程页面。');
+  } finally {
+    if ([waiting, 'PDF 任务已完成，正在等待视频加载。'].includes(automation.get(tabId))) automation.delete(tabId);
   }
 }
 
@@ -757,8 +807,9 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     void enqueue(id, () => onMediaDetected(id, sender, message.ids)).catch(() => {});
     return;
   }
-  if (id != null && ['pdfDetected', 'pdfEnded'].includes(message.type)) {
-    void enqueue(id, () => onPdfEvent(id, sender.documentId, message.type === 'pdfEnded')).catch(() => {});
+  if (id != null && ['pdfDetected', 'pdfEnded', 'pdfTaskConfirmed'].includes(message.type)) {
+    const positions = Array.isArray(message.positions) ? message.positions : [];
+    void enqueue(id, () => onPdfEvent(id, sender.documentId, message.type, positions)).catch(() => {});
     return;
   }
   if (id != null && message.type === 'quizDetected' && !tabQueue.has(id)) {
